@@ -1,0 +1,22 @@
+[package]
+name = "cleaner-rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cross-platform 4-category discovery rule catalog for AgentSweep"
+
+[dependencies]
+cleaner-core.workspace = true
+dunce.workspace = true
+ignore.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+filetime.workspace = true
+tempfile.workspace = true

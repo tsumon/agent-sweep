@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cleaner-core",
+    "crates/cleaner-rules",
+    "crates/cleaner-safety",
+    "crates/cleaner-cli",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["AgentSweep Contributors"]
+description = "Cross-platform AI agent, build artifact, and developer cache disk cleaner"
+
+[workspace.dependencies]
+# Internal workspace crates
+cleaner-core = { path = "crates/cleaner-core" }
+cleaner-rules = { path = "crates/cleaner-rules" }
+cleaner-safety = { path = "crates/cleaner-safety" }
+
+# Tauri v2 desktop shell
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-notification = "2"
+
+# Filesystem traversal, sizing & identity
+ignore = "0.4"
+walkdir = "2.5"
+rayon = "1.10"
+filesize = "0.2"
+same-file = "1.0"
+dunce = "1.0"
+dashmap = "6"
+
+# OS integration & safety
+trash = "5"
+sysinfo = "0.40"
+directories = "6"
+globset = "0.4"
+libc = "0.2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_RestartManager",
+] }
+
+# Serialization, config, hashing & time
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+jiff = { version = "0.2", features = ["serde"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Async, errors, logging & CLI
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive"] }
+
+# Test fixtures
+tempfile = "3"
+filetime = "0.2"

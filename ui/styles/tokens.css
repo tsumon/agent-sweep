@@ -1,0 +1,197 @@
+/* AgentSweep Design Tokens — Light & Dark Theme */
+
+:root {
+  /* Native system typography stack (zero external CDN, crisp CJK across macOS/Windows/Linux) */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC",
+    "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei UI", "Noto Sans CJK SC", "Noto Sans",
+    system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", "Cascadia Code", Menlo, Monaco,
+    Consolas, monospace;
+
+  /* Type scale */
+  --text-xs: 11px;
+  --text-sm: 12.5px;
+  --text-base: 13.5px;
+  --text-md: 15px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+  --text-2xl: 32px;
+  --text-hero: 40px;
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Radii */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-pill: 9999px;
+
+  /* Layout metrics */
+  --sidebar-width: 228px;
+  --topbar-height: 56px;
+  --drawer-width: 520px;
+
+  /* Transitions */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 130ms;
+  --dur-med: 210ms;
+  --dur-slow: 300ms;
+
+  /* Z-index stack */
+  --z-sticky: 20;
+  --z-topbar: 30;
+  --z-selbar: 40;
+  --z-backdrop: 80;
+  --z-drawer: 90;
+  --z-popover: 110;
+  --z-toast: 130;
+}
+
+/* =========================================================
+   DARK THEME (Default refined obsidian / Linear-inspired)
+   ========================================================= */
+[data-theme="dark"] {
+  --bg-canvas: #0c0f15;
+  --bg-sidebar: #10141c;
+  --bg-surface: #141923;
+  --bg-surface-elevated: #1a202d;
+  --bg-surface-hover: #21293a;
+  --bg-surface-active: #273147;
+  --bg-glass: rgba(16, 20, 28, 0.84);
+  --bg-input: #0e121a;
+  --bg-code: #0b0e14;
+
+  --border-subtle: rgba(255, 255, 255, 0.068);
+  --border-default: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #9aa7bd;
+  --text-muted: #6c7a92;
+  --text-inverse: #ffffff;
+
+  /* Brand accent */
+  --accent: #6382ff;
+  --accent-hover: #7a95ff;
+  --accent-active: #4f6ef2;
+  --accent-soft: rgba(99, 130, 255, 0.15);
+  --accent-border: rgba(99, 130, 255, 0.35);
+
+  /* 4 Category accents */
+  --cat-agent: #9b7bff;
+  --cat-agent-soft: rgba(155, 123, 255, 0.15);
+  --cat-builds: #38bdf8;
+  --cat-builds-soft: rgba(56, 189, 248, 0.15);
+  --cat-caches: #34d399;
+  --cat-caches-soft: rgba(52, 211, 153, 0.15);
+  --cat-models: #fb923c;
+  --cat-models-soft: rgba(251, 146, 60, 0.15);
+
+  /* Risk Tiers & Safety Statuses */
+  --t1-color: #34d399;
+  --t1-bg: rgba(16, 185, 129, 0.14);
+  --t1-border: rgba(52, 211, 153, 0.28);
+
+  --t2-color: #fbbf24;
+  --t2-bg: rgba(245, 158, 11, 0.14);
+  --t2-border: rgba(251, 191, 36, 0.3);
+
+  --t3-color: #fb7185;
+  --t3-bg: rgba(244, 63, 94, 0.15);
+  --t3-border: rgba(251, 113, 133, 0.32);
+
+  /* Semantic info / danger */
+  --danger: #f43f5e;
+  --danger-hover: #fb7185;
+  --danger-soft: rgba(244, 63, 94, 0.14);
+  --danger-border: rgba(244, 63, 94, 0.36);
+
+  --info: #60a5fa;
+  --info-soft: rgba(96, 165, 250, 0.13);
+  --info-border: rgba(96, 165, 250, 0.3);
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.34);
+  --focus-ring: 0 0 0 2.5px rgba(99, 130, 255, 0.42);
+}
+
+/* =========================================================
+   LIGHT THEME (Crisp macOS Sonoma / Raycast alabaster)
+   ========================================================= */
+[data-theme="light"] {
+  --bg-canvas: #f5f6f9;
+  --bg-sidebar: #eceff5;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #f8f9fc;
+  --bg-surface-hover: #eef1f7;
+  --bg-surface-active: #e4e9f3;
+  --bg-glass: rgba(245, 246, 249, 0.85);
+  --bg-input: #ffffff;
+  --bg-code: #f3f5fa;
+
+  --border-subtle: rgba(15, 23, 42, 0.075);
+  --border-default: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.2);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-inverse: #ffffff;
+
+  /* Brand accent */
+  --accent: #4c6ef5;
+  --accent-hover: #3b5bdb;
+  --accent-active: #364fc7;
+  --accent-soft: rgba(76, 110, 245, 0.11);
+  --accent-border: rgba(76, 110, 245, 0.3);
+
+  /* 4 Category accents */
+  --cat-agent: #7c3aed;
+  --cat-agent-soft: rgba(124, 58, 237, 0.1);
+  --cat-builds: #0284c7;
+  --cat-builds-soft: rgba(2, 132, 199, 0.1);
+  --cat-caches: #059669;
+  --cat-caches-soft: rgba(5, 150, 105, 0.1);
+  --cat-models: #ea580c;
+  --cat-models-soft: rgba(234, 88, 12, 0.1);
+
+  /* Risk Tiers & Safety Statuses */
+  --t1-color: #047857;
+  --t1-bg: rgba(16, 185, 129, 0.12);
+  --t1-border: rgba(5, 150, 105, 0.28);
+
+  --t2-color: #b45309;
+  --t2-bg: rgba(245, 158, 11, 0.14);
+  --t2-border: rgba(217, 119, 6, 0.3);
+
+  --t3-color: #be123c;
+  --t3-bg: rgba(244, 63, 94, 0.12);
+  --t3-border: rgba(225, 29, 72, 0.28);
+
+  /* Semantic info / danger */
+  --danger: #e11d48;
+  --danger-hover: #be123c;
+  --danger-soft: rgba(225, 29, 72, 0.09);
+  --danger-border: rgba(225, 29, 72, 0.3);
+
+  --info: #2563eb;
+  --info-soft: rgba(37, 99, 235, 0.09);
+  --info-border: rgba(37, 99, 235, 0.26);
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 6px 18px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
+  --focus-ring: 0 0 0 2.5px rgba(76, 110, 245, 0.32);
+}

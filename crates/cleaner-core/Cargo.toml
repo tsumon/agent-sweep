@@ -1,0 +1,33 @@
+[package]
+name = "cleaner-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core DTOs, configuration, physical/hardlink size engine, and parallel scan coordinator for AgentSweep"
+
+[dependencies]
+dashmap.workspace = true
+directories.workspace = true
+dunce.workspace = true
+filesize.workspace = true
+ignore.workspace = true
+jiff.workspace = true
+rayon.workspace = true
+same-file.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+filetime.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,26 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local release binaries & packaging outputs
+/bin/
+/dist/
+/dist-desktop/
+/dist-cli/
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local debug/logs/runtime artifacts
+*.log
+.env
+.env.*

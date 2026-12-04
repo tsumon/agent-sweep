@@ -1,0 +1,536 @@
+{
+  "app": {
+    "name": "AgentSweep",
+    "tagline": "AI 空间清理器",
+    "demoMode": "演示数据",
+    "demoBannerTitle": "当前为浏览器演示模式",
+    "demoBannerDesc": "未检测到 Tauri 桌面运行时，正在展示高度仿真的本地模拟扫描与清理流程。所有操作仅影响内存状态，不会触碰真实磁盘。"
+  },
+  "nav": {
+    "overview": "总览",
+    "treemap": "空间分布",
+    "list": "清理清单",
+    "history": "历史与撤销",
+    "settings": "设置与诊断"
+  },
+  "toolbar": {
+    "scan": "立即扫描",
+    "rescan": "重新扫描",
+    "cancel": "取消扫描",
+    "scanning": "正在扫描工作区与 AI 缓存…",
+    "activeDaysPill": "活跃保护 ≤ {days} 天",
+    "doctorChecking": "环境自检",
+    "doctorOk": "环境正常",
+    "doctorWarn": "{count} 项提示",
+    "lastScan": "上次扫描：{time}（耗时 {duration}）",
+    "notScannedYet": "尚未扫描",
+    "toggleTheme": "切换深色 / 浅色主题"
+  },
+  "scan": {
+    "entries": "{count} 项已遍历",
+    "found": "发现 {count} 个可分析目标",
+    "cancelledToast": "已取消当前扫描",
+    "completedToast": "扫描完成：发现 {count} 项，立即释放 {size}",
+    "failedToast": "扫描失败：{error}"
+  },
+  "categories": {
+    "all": "全部分类",
+    "agentData": "AI Agent 数据",
+    "agentDataDesc": "Antigravity 录屏/脑图日志、Claude Code 调试与历史、Cursor/Windsurf 缓存",
+    "projectBuilds": "项目构建与工作树",
+    "projectBuildsDesc": "node_modules、Rust target、Python .venv、孤立 Git Worktree 与沙箱副本",
+    "toolCaches": "浏览器 / 包管 / MCP 缓存",
+    "toolCachesDesc": "Playwright 浏览器、pnpm/npm/uv/Cargo 缓存与 MCP 临时服务缓存",
+    "modelsDocker": "本地模型与容器",
+    "modelsDockerDesc": "Ollama / HuggingFace / LM Studio 权重、Docker Buildx 缓存与虚拟磁盘"
+  },
+  "risk": {
+    "all": "全部风险",
+    "safeRebuildable": "T1 安全重建",
+    "cautionHistory": "T2 谨慎历史",
+    "highRiskExternal": "T3 高危外置",
+    "t1Short": "T1 安全",
+    "t2Short": "T2 谨慎",
+    "t3Short": "T3 高危"
+  },
+  "safety": {
+    "allow": "允许清理",
+    "warn": "需注意",
+    "block": "已保护",
+    "reasonsTitle": "安全检查详情",
+    "noReasons": "已通过全部安全闸门（非系统路径、非活跃工作区、无脏 Git 或数据库锁）。",
+    "blockedHint": "该项目被安全策略锁定，无法勾选清理。"
+  },
+  "safetyReasons": {
+    "live_agent_session": {
+      "message": "AI Agent 实时会话保护中（24 小时内活跃）",
+      "detail": "为防止中断正在进行的对话或上下文，24 小时内修改的会话目录始终禁止清理。"
+    },
+    "active_session_floor": {
+      "message": "处于 24 小时会话安全保护期内",
+      "detail": "最近 24 小时内活跃的 Agent 会话状态受强制保护。"
+    },
+    "recently_active_agent_data": {
+      "message": "最近活跃的 AI Agent 数据",
+      "detail": "修改时间位于当前设置的活跃保护天数窗口内，清理前请确认无需回溯历史。"
+    },
+    "active_project": {
+      "message": "近期活跃项目（处于活跃保护天数内）",
+      "detail": "该项目最近有代码修改或 Git 提交，受活跃天数保护策略锁定。"
+    },
+    "recently_active": {
+      "message": "近期活跃目录（处于活跃保护天数内）",
+      "detail": "修改时间小于当前设置的活跃保护天数阈值。"
+    },
+    "active_process": {
+      "message": "所属应用或进程正在运行",
+      "detail": "检测到关联进程处于运行状态，已阻止清理以防损坏运行中的会话或缓存。"
+    },
+    "process_running": {
+      "message": "所属应用或进程正在运行",
+      "detail": "请先退出对应桌面应用或 CLI 进程后再尝试清理。"
+    },
+    "process_cwd_lock": {
+      "message": "有活跃进程正以此目录作为工作路径",
+      "detail": "检测到运行中进程的工作目录（CWD）位于此项目内。"
+    },
+    "process_cmdline_lock": {
+      "message": "有运行中进程的命令行正引用此路径",
+      "detail": "检测到活跃进程参数指向该目录。"
+    },
+    "windows_file_lock": {
+      "message": "文件正被 Windows 进程占用锁定",
+      "detail": "目标文件存在独占句柄锁，请关闭相关 IDE 或终端后再试。"
+    },
+    "locked_file": {
+      "message": "目标文件已被系统或进程锁定",
+      "detail": "请关闭占用该文件的程序后重新扫描。"
+    },
+    "active_sqlite_wal": {
+      "message": "检测到活跃 SQLite WAL 日志（严禁直接删除）",
+      "detail": "存在 -wal/-shm 活跃事务文件。请完全关闭对应应用后使用离线 SQLite VACUUM 压缩。"
+    },
+    "sqlite_wal_active": {
+      "message": "检测到活跃 SQLite WAL 日志（严禁直接删除）",
+      "detail": "直接删除会导致登录态失效或数据库损坏，请先退出应用后离线执行 VACUUM。"
+    },
+    "git_index_lock": {
+      "message": "检测到 .git/index.lock 锁文件",
+      "detail": "Git 操作可能正在进行中，已自动保护以防破坏仓库索引。"
+    },
+    "lockfile_present": {
+      "message": "检测到活跃锁文件",
+      "detail": "目标目录存在进程锁文件（如 SingletonLock 等），当前禁止清理。"
+    },
+    "live_pid_lock": {
+      "message": "检测到关联活跃 PID 锁文件",
+      "detail": "锁文件指向正在运行的进程，已自动阻止清理。"
+    },
+    "git_dirty_worktree": {
+      "message": "存在未提交修改的脏 Git 工作树",
+      "detail": "检测到未提交的代码改动或未跟踪文件，已严格禁止清理以防代码丢失。"
+    },
+    "dirty_git_worktree": {
+      "message": "存在未提交修改的脏 Git 工作树",
+      "detail": "检测到未提交改动、未跟踪文件或未推送提交，已自动保护。"
+    },
+    "git_unpushed_commits": {
+      "message": "存在尚未推送到远端的 Git 提交",
+      "detail": "请先将本地提交 push 到远端仓库后再移除该工作树。"
+    },
+    "unpushed_git_commits": {
+      "message": "存在尚未推送到远端的 Git 提交",
+      "detail": "检测到本地分支领先上游或缺少远端跟踪分支。"
+    },
+    "git_in_progress_op": {
+      "message": "Git 仓库正处于合并 / 变基 / 拣选状态",
+      "detail": "检测到 MERGE_HEAD / REBASE_HEAD 等进行中的 Git 操作，已禁止清理。"
+    },
+    "git_worktree_locked": {
+      "message": "Git 工作树已被手动锁定（git worktree lock）",
+      "detail": "该工作树带有 locked 标记，需先手动解锁。"
+    },
+    "git_unborn_head": {
+      "message": "Git 分支尚无初始提交",
+      "detail": "检测到未提交的初始分支状态，已保守保护。"
+    },
+    "git_unreachable_head": {
+      "message": "处于游离 HEAD（Detached HEAD）且无上游备份",
+      "detail": "游离提交若被删除将难以恢复，已自动保护。"
+    },
+    "git_stash_present": {
+      "message": "Git 仓库包含未应用的 Stash 暂存",
+      "detail": "请先检查并清理或恢复 git stash 后再移除。"
+    },
+    "git_error": {
+      "message": "Git 状态检测异常（安全降级为保护）",
+      "detail": "无法确认该 Git 工作树是否干净，按 fail-closed 原则拒绝清理。"
+    },
+    "protected_credential": {
+      "message": "受保护的凭据或关键配置文件",
+      "detail": "匹配不可变系统凭据与配置防误删规则（如 auth/token/.env/settings.json 等）。"
+    },
+    "embedded_protected_credential": {
+      "message": "目录内包含受保护的凭据或密钥文件",
+      "detail": "在待清理目录下发现了 .env、密钥或配置文件，已整体阻止清理。"
+    },
+    "whitelisted_path": {
+      "message": "已加入用户白名单路径",
+      "detail": "该路径位于您的受保护白名单中。"
+    },
+    "whitelisted_glob": {
+      "message": "匹配用户白名单 Glob 规则",
+      "detail": "该路径命中了您配置的白名单通配规则。"
+    },
+    "whitelisted": {
+      "message": "受用户白名单保护",
+      "detail": "可在设置页面中管理白名单路径与规则。"
+    },
+    "ignore_sentinel": {
+      "message": "检测到 .agent-cleaner-ignore 保护标记",
+      "detail": "该目录或上级目录包含忽略标记文件，已跳过清理。"
+    },
+    "symlink_escape": {
+      "message": "检测到越界符号链接 / 联接点",
+      "detail": "符号链接指向工作区之外，已阻止以避免误删外部目标。"
+    },
+    "symlink_target": {
+      "message": "目标是符号链接或 NTFS 联接点",
+      "detail": "绝不跟随或删除符号链接目标。"
+    },
+    "macos_sip_or_immutable": {
+      "message": "受 macOS SIP 或不可变标志保护",
+      "detail": "文件带有 SF_RESTRICTED 或 IMMUTABLE 系统标志，禁止修改。"
+    },
+    "cloud_placeholder": {
+      "message": "云端占位文件（iCloud / OneDrive 未下载）",
+      "detail": "已零水合跳过，不会触发云端下载或删除远端文件。"
+    },
+    "stale_target": {
+      "message": "目标在扫描后已发生变化（TOCTOU 校验保护）",
+      "detail": "文件 inode 或修改时间与方案生成时不一致，请重新扫描。"
+    },
+    "forbidden_system_root": {
+      "message": "禁止操作的系统关键目录",
+      "detail": "命中操作系统受保护路径黑名单。"
+    },
+    "forbidden_home_root": {
+      "message": "禁止清理用户主目录根路径",
+      "detail": "绝不允许直接操作用户主目录本身。"
+    },
+    "forbidden_sensitive_home_dir": {
+      "message": "受保护的个人敏感目录（桌面 / 文档 / SSH 等）",
+      "detail": "系统硬编码保护用户个人数据与密钥目录。"
+    },
+    "forbidden_home_container": {
+      "message": "受保护的应用配置根容器目录",
+      "detail": "仅允许清理明确的子缓存目录，禁止删除整个应用容器。"
+    },
+    "root_self_target": {
+      "message": "目标与扫描根目录相同",
+      "detail": "禁止将整个扫描根目录作为清理项。"
+    },
+    "invalid_path": {
+      "message": "无效路径",
+      "detail": "路径格式异常，已安全拦截。"
+    },
+    "path_traversal": {
+      "message": "检测到路径遍历片段（..）",
+      "detail": "包含非法相对路径段，已拦截。"
+    },
+    "relative_path": {
+      "message": "非绝对路径",
+      "detail": "仅允许对规范化绝对路径执行操作。"
+    },
+    "parent_canonicalize_failed": {
+      "message": "父目录规范化校验失败",
+      "detail": "无法验证目标路径的真实磁盘位置。"
+    },
+    "root_canonicalize_failed": {
+      "message": "扫描根目录规范化失败",
+      "detail": "无法确认该项安全归属于已配置的扫描根目录。"
+    },
+    "metadata_error": {
+      "message": "无法读取文件元数据（权限不足或已移除）",
+      "detail": "按 fail-closed 安全策略跳过该项目。"
+    },
+    "recycle_bin_disabled": {
+      "message": "系统回收站 / 废纸篓不可用",
+      "detail": "当前卷未启用回收站，系统不会静默降级为永久删除。"
+    },
+    "recycle_bin_capacity_exceeded": {
+      "message": "目标体积超过系统回收站容量限制",
+      "detail": "如需清理请显式切换至永久删除模式并二次确认。"
+    },
+    "recycle_bin_unsupported": {
+      "message": "当前文件系统不支持安全移至废纸篓",
+      "detail": "例如跨挂载点目录，请确认后再选择处理方式。"
+    },
+    "caution_history": {
+      "message": "包含按次编辑回退快照与历史记录",
+      "detail": "移至废纸篓后在清空前仍可恢复，建议先确认无需回溯近期改动。"
+    },
+    "worktree_clean_pushed": {
+      "message": "干净且已推送的孤立 Git 工作树",
+      "detail": "已通过只读 Git 检查确认无未提交改动及未推送提交，将调用 git worktree remove 安全移除。"
+    },
+    "high_risk_model": {
+      "message": "大体积本地大语言模型权重",
+      "detail": "删除后如再次使用需重新下载数 GB 模型文件；模型凭据与配置会被严格保留。"
+    },
+    "large_llm_weight": {
+      "message": "大体积本地大语言模型权重",
+      "detail": "删除后需重新拉取权重文件，请按需勾选清理。"
+    },
+    "sparse_vm_disk": {
+      "message": "稀疏虚拟磁盘镜像（仅指引，禁止直接删除）",
+      "detail": "物理占用远小于逻辑大小；请先执行 docker prune，再按压缩指引归还宿主机空间。"
+    },
+    "advisory_only": {
+      "message": "仅提供手动维护与压缩指引",
+      "detail": "该项目不会自动删除文件，勾选预览可查看安全压缩步骤。"
+    }
+  },
+  "doctorNotices": {
+    "macos_fda_missing": {
+      "title": "未授予 macOS「完全磁盘访问权限」",
+      "detail": "核心 AI Agent 缓存（~/.gemini、~/.claude、~/.codex、~/.cargo 及工作区）仍可正常扫描，仅部分受 TCC 保护的 ~/Library 系统目录会被跳过。可在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权。"
+    },
+    "scan_roots_empty": {
+      "title": "尚未配置项目工作区扫描根目录",
+      "detail": "请在「设置」中添加代码目录（如 ~/Projects、~/Code），以发现项目内的 node_modules、target/ 与 .venv 构建产物。"
+    },
+    "vm_disk_compaction": {
+      "title": "检测到容器虚拟磁盘镜像（Docker.raw / VHDX）",
+      "detail": "切勿直接删除虚拟磁盘文件；请先运行 docker system prune，再通过 Docker Desktop 重启 / Troubleshoot 或 WSL2 Optimize-VHD 归还宿主机磁盘空间。"
+    },
+    "apfs_cow_awareness": {
+      "title": "已启用 APFS 克隆与稀疏文件真实空间核算",
+      "detail": "采用物理块占用（st_blocks × 512）与硬链接 inode 去重，确保显示的「立即释放」空间真实可靠、不重复计数。"
+    }
+  },
+  "strategy": {
+    "trash": "移至废纸篓",
+    "permanentOptIn": "可选彻底删除",
+    "delegateCli": "调用安全 CLI",
+    "vacuumOffline": "离线 VACUUM",
+    "advisoryOnly": "仅压缩指引"
+  },
+  "selection": {
+    "reclaimableNow": "立即释放空间",
+    "selectSafeT1": "勾选安全 T1",
+    "clear": "清空勾选",
+    "previewCleanup": "预览清理",
+    "sharedNote": "另含 {size} 共享硬链接（仅当所有引用均删除后释放）",
+    "selectedSafeToast": "已勾选 {count} 个安全 T1 项目（{size}）"
+  },
+  "dashboard": {
+    "heroKicker": "可立即回收的真实物理空间",
+    "reclaimableNow": "立即释放",
+    "sharedHardlink": "共享 / 硬链接",
+    "sharedHardlinkHint": "如 pnpm/Cargo 硬链接，单独删除单份副本不会立即释放物理块",
+    "physicalOnDisk": "物理占用",
+    "logicalSize": "逻辑大小",
+    "sparseNote": "含稀疏文件（逻辑大于物理）",
+    "cowEstimated": "APFS CoW 估算",
+    "cowTooltip": "包含 APFS 写时复制克隆，仅当全部克隆均被移除时才完全释放共享块",
+    "totalFiles": "扫描文件数",
+    "viewList": "查看明细",
+    "viewTreemap": "查看矩形树图",
+    "categoryShare": "四类空间占比分布",
+    "topSpaceHogs": "空间占用 Top 排行",
+    "seeAll": "查看全部 ({count})",
+    "itemsCount": "{count} 项",
+    "fdaTitle": "macOS 未授予「完全磁盘访问权限」",
+    "fdaDesc": "大部分 AI Agent 缓存仍可正常扫描，但部分受 TCC 保护的目录已安全跳过（跳过 {count} 处）。授予权限可获得更完整的分析结果。",
+    "fdaButton": "打开系统设置",
+    "skippedPathsToggle": "查看跳过的路径 ({count})",
+    "vmAdvisoryTitle": "检测到容器虚拟磁盘（Docker.raw / VHDX）",
+    "vmAdvisoryDesc": "稀疏虚拟磁盘严禁直接删除。执行 docker builder prune 后，请按指引触发 fstrim 或 VHDX 压缩以向宿主机归还空间。",
+    "emptyTitle": "准备就绪，发现 AI 开发环境中的磁盘冗余",
+    "emptyDesc": "安全扫描 AI Agent 录屏缓存、项目构建产物、包管理/MCP 缓存及本地模型容器，默认只读预览、默认移至废纸篓。",
+    "startFirstScan": "开始首次扫描"
+  },
+  "treemap": {
+    "allCategories": "全部分类",
+    "metricReclaimable": "按立即释放",
+    "metricPhysical": "按物理占用",
+    "drillHint": "点击分类标题可下钻；点击色块切换勾选状态",
+    "selectCategorySafe": "勾选当前分类安全项",
+    "emptyTitle": "暂无可视化分布数据",
+    "emptyDesc": "请先运行磁盘扫描，或切换至「按物理占用」查看受保护/共享项目。",
+    "tooltipPhysical": "物理占用",
+    "tooltipLogical": "逻辑大小",
+    "tooltipReclaimable": "立即释放",
+    "tooltipShared": "共享硬链接",
+    "tooltipFiles": "文件数",
+    "tooltipModified": "最近修改",
+    "tooltipSelected": "已勾选待清理",
+    "tooltipClickSelect": "点击勾选 / 取消勾选",
+    "tooltipSparse": "稀疏文件"
+  },
+  "list": {
+    "searchPlaceholder": "搜索名称、规则 ID、路径、标签或安全原因…",
+    "mcpOnly": "仅看 MCP",
+    "hideBlocked": "隐藏已保护",
+    "sortBy": "排序：",
+    "sortReclaimable": "立即释放",
+    "sortPhysical": "物理大小",
+    "sortMtime": "修改时间",
+    "sortName": "名称",
+    "sortRisk": "风险等级",
+    "colTarget": "清理目标与路径",
+    "colCategory": "分类",
+    "colRisk": "风险",
+    "colSafety": "安全检查",
+    "colSize": "可释放 / 物理",
+    "colModified": "最近修改",
+    "colActions": "操作",
+    "reveal": "在访达 / 文件管理器中显示",
+    "whitelist": "加入白名单",
+    "whitelistedToast": "已加入白名单：{path}",
+    "revealFailed": "无法在文件管理器中打开：{error}",
+    "filesUnit": "{count} 个文件",
+    "sharedSub": "共享 {size}",
+    "advisorySub": "仅指引",
+    "noMatchesTitle": "没有符合当前筛选条件的项目",
+    "noMatchesDesc": "尝试清空搜索词、关闭「仅看 MCP」或取消勾选「隐藏已保护」。",
+    "resetFilters": "重置筛选"
+  },
+  "preview": {
+    "title": "清理预览（Dry-Run）",
+    "subtitle": "方案哈希校验已就绪，确认前不会改动任何文件",
+    "buildingPlan": "正在生成只读清理方案与 TOCTOU 指纹校验…",
+    "modeTrash": "移至废纸篓（推荐）",
+    "modeTrashDesc": "O(1) 安全移入系统废纸篓，支持从历史记录撤销或找回",
+    "modePermanent": "永久删除（高危）",
+    "modePermanentDesc": "跳过废纸篓直接移除，不可恢复；适合超大规模目录",
+    "kpiTargets": "待处理项",
+    "kpiReclaimable": "预计立即释放",
+    "kpiShared": "共享 / 告警",
+    "permanentWarningTitle": "危险：永久删除不可恢复",
+    "permanentWarningDesc": "所选文件与目录将被直接从文件系统抹除，不会进入系统废纸篓，且无法通过历史记录恢复。",
+    "permanentCheckbox": "我已核对下方全部路径，确认永久删除所选文件",
+    "permanentInputLabel": "请输入 DELETE 以解锁永久删除按钮：",
+    "sectionFiles": "文件与目录清理 ({count})",
+    "sectionCli": "委托原生安全 CLI 执行 ({count})",
+    "sectionAdvisory": "离线 VACUUM 与虚拟磁盘压缩指引 ({count})",
+    "copyCmd": "复制命令",
+    "copiedToast": "命令已复制到剪贴板",
+    "executeTrash": "确认移至废纸篓",
+    "executePermanent": "确认永久删除",
+    "executing": "正在安全执行清理…",
+    "cancel": "取消",
+    "close": "关闭",
+    "resultTitle": "清理执行完成",
+    "resultFreed": "本次实际释放空间",
+    "resultSucceeded": "成功 {count}",
+    "resultSkipped": "跳过 {count}",
+    "resultFailed": "失败 {count}",
+    "viewHistory": "查看历史与撤销",
+    "rescanNow": "重新扫描验证",
+    "planError": "生成清理方案失败：{error}",
+    "execError": "执行清理失败：{error}",
+    "noExecutableItems": "当前方案仅包含指引项目，无直接删除操作。"
+  },
+  "guidance": {
+    "cursor_state_vscdb_vacuum": {
+      "title": "Cursor state.vscdb 离线 SQLite VACUUM 指引",
+      "steps": "严禁直接删除 state.vscdb（会导致登录失效与无限 Loading Chat）。请先完全退出 Cursor，然后运行：sqlite3 \"~/Library/Application Support/Cursor/User/globalStorage/state.vscdb\" \"VACUUM;\""
+    },
+    "sqlite_vacuum_offline": {
+      "title": "SQLite 数据库离线压缩（VACUUM）",
+      "steps": "请先完全关闭对应的桌面应用，确保不存在 -wal/-shm 活跃事务文件后再运行 sqlite3 <db> \"VACUUM;\" 回收空闲页。"
+    },
+    "docker_raw_macos": {
+      "title": "macOS Docker Desktop（Docker.raw）空间回收指引",
+      "steps": "先执行 docker builder prune -f 与 docker image prune -f 清理容器层，再重启 Docker Desktop 或在 Troubleshoot 面板中触发磁盘回收（fstrim）。切勿直接删除 Docker.raw。"
+    },
+    "orbstack_macos": {
+      "title": "macOS OrbStack（data.img）空间回收指引",
+      "steps": "执行 docker prune 后 OrbStack 通常会自动收缩稀疏镜像；如未及时释放，可打开 OrbStack → Storage 检查缓存状态。"
+    },
+    "colima_macos": {
+      "title": "macOS Colima 虚拟磁盘指引",
+      "steps": "Colima 原始磁盘在 prune 后不会自动缩容；如需彻底重置虚拟盘，请先备份卷数据后再由用户手动执行 colima stop && colima delete。"
+    },
+    "wsl2_vhdx_windows": {
+      "title": "Windows WSL2 / Docker（ext4.vhdx）压缩指引",
+      "steps": "执行 docker prune 后，以管理员身份运行 PowerShell：先执行 wsl --shutdown，再运行 Optimize-VHD -Path <vhdx路径> -Mode Full（家庭版可使用 diskpart compact vdisk）。"
+    },
+    "generic_advisory": {
+      "title": "手动维护指引（不会自动删除）",
+      "steps": "该项目涉及虚拟磁盘镜像或活跃数据库文件，已按只读策略展示，请按工具官方文档安全压缩。"
+    }
+  },
+  "settings": {
+    "scanRootsTitle": "扫描根目录",
+    "scanRootsDesc": "仅扫描您指定的代码工作区目录（以及已知 AI 工具与包缓存默认路径），绝不会扫描系统根目录。",
+    "addFolder": "选择文件夹…",
+    "addPathPlaceholder": "输入绝对路径，例如 ~/Projects",
+    "addBtn": "添加",
+    "removeBtn": "移除",
+    "activeDaysTitle": "最近活跃保护阈值",
+    "activeDaysDesc": "凡是在设定天数内有文件修改或 Git 提交的项目与会话，将自动阻止清理或发出保护警告。",
+    "activeDaysUnit": "{days} 天",
+    "whitelistTitle": "路径与 Glob 白名单",
+    "whitelistDesc": "白名单内的任何路径或模式将永久受保护，扫描时标记为「已保护」。",
+    "whitelistPaths": "保护路径",
+    "whitelistGlobs": "保护 Glob 规则",
+    "globPlaceholder": "例如 **/production/** 或 **/*.keep",
+    "categoriesTitle": "启用扫描分类",
+    "categoriesDesc": "控制哪些类型的 AI 与开发缓存参与扫描。",
+    "appearanceTitle": "界面语言与主题",
+    "appearanceDesc": "立即生效并自动保存至本地配置。",
+    "languageLabel": "界面语言",
+    "langAuto": "跟随系统（自动）",
+    "themeLabel": "外观主题",
+    "themeSystem": "跟随系统",
+    "themeDark": "深色模式",
+    "themeLight": "浅色模式",
+    "doctorTitle": "系统环境诊断（Doctor）",
+    "doctorDesc": "检查操作系统权限、磁盘卷余量与可供安全委托的外部 CLI 工具。",
+    "refreshDoctor": "重新检测",
+    "osPlatform": "运行平台",
+    "fdaStatus": "完全磁盘访问权限",
+    "fdaGranted": "已授权",
+    "fdaMissing": "未授权",
+    "fdaNotApplicable": "不适用（非 macOS）",
+    "cliTools": "已检测到的安全 CLI 工具",
+    "diskVolumes": "磁盘卷空间",
+    "volumeFree": "可用 {avail} / 共 {total}",
+    "noticesTitle": "诊断建议",
+    "savedToast": "配置已保存",
+    "saveFailedToast": "保存配置失败：{error}",
+    "emptyList": "暂无配置项"
+  },
+  "history": {
+    "title": "清理审计日志与撤销",
+    "subtitle": "所有移至废纸篓、删除与 CLI 执行均有完整 JSONL 审计记录",
+    "refresh": "刷新记录",
+    "undoRun": "撤销 / 从废纸篓恢复",
+    "undoing": "正在恢复…",
+    "undoDoneToast": "恢复完成：成功 {restored} 项，失败 {failed} 项",
+    "undoFailedToast": "恢复失败：{error}",
+    "runId": "批次",
+    "freedLabel": "已释放 {size}",
+    "entriesCount": "{count} 条记录",
+    "statusTrashed": "已移至废纸篓",
+    "statusDeleted": "已永久删除",
+    "statusDelegated": "已执行 CLI",
+    "statusRestored": "已恢复",
+    "statusSkipped": "已跳过",
+    "statusFailed": "失败",
+    "emptyTitle": "暂无清理历史记录",
+    "emptyDesc": "当您完成清理后，此处会按批次记录释放的空间与恢复入口。"
+  },
+  "time": {
+    "justNow": "刚刚",
+    "minutesAgo": "{n} 分钟前",
+    "hoursAgo": "{n} 小时前",
+    "daysAgo": "{n} 天前",
+    "weeksAgo": "{n} 周前",
+    "monthsAgo": "{n} 个月前",
+    "yearsAgo": "{n} 年前"
+  }
+}

@@ -1,0 +1,233 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-desktop:
+    name: Desktop Bundle (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundle_args: --bundles dmg,app
+          - label: macOS-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundle_args: --bundles dmg,app
+          - label: Windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundle_args: --bundles msi,nsis
+          - label: Linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundle_args: --bundles appimage,deb
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 & bundling dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            file
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore Cargo build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install zero-Node Tauri CLI (v2)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      - name: Build desktop installer bundles via tauri-action (zero-Node)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional macOS signing & notarization (gracefully builds unsigned when unset)
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Optional Windows code signing (gracefully builds unsigned when unset)
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        with:
+          projectPath: .
+          tauriScript: cargo tauri
+          args: --target ${{ matrix.target }} ${{ matrix.bundle_args }}
+
+      - name: Stage macOS bundles (.dmg and .app.tar.gz)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-desktop
+          BUNDLE_DIR="target/${{ matrix.target }}/release/bundle"
+          for dmg in "${BUNDLE_DIR}"/dmg/*.dmg; do
+            [ -f "$dmg" ] && cp "$dmg" "dist-desktop/$(basename "$dmg" .dmg)-${{ matrix.target }}.dmg"
+          done
+          if [ -d "${BUNDLE_DIR}/macos/AgentSweep.app" ]; then
+            tar -czf "dist-desktop/AgentSweep-${{ matrix.target }}.app.tar.gz" -C "${BUNDLE_DIR}/macos" AgentSweep.app
+          fi
+          ls -lh dist-desktop
+
+      - name: Stage Windows bundles (.msi and .exe)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-desktop | Out-Null
+          $bundleDir = "target\${{ matrix.target }}\release\bundle"
+          Get-ChildItem -Path "$bundleDir\msi\*.msi" -ErrorAction SilentlyContinue | Copy-Item -Destination dist-desktop\
+          Get-ChildItem -Path "$bundleDir\nsis\*.exe" -ErrorAction SilentlyContinue | Copy-Item -Destination dist-desktop\
+          Get-ChildItem dist-desktop
+
+      - name: Stage Linux bundles (.AppImage and .deb)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-desktop
+          BUNDLE_DIR="target/${{ matrix.target }}/release/bundle"
+          find "${BUNDLE_DIR}/appimage" -maxdepth 1 -name '*.AppImage' -exec cp {} dist-desktop/ \; || true
+          find "${BUNDLE_DIR}/deb" -maxdepth 1 -name '*.deb' -exec cp {} dist-desktop/ \; || true
+          ls -lh dist-desktop
+
+      - name: Upload desktop bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.label }}
+          path: dist-desktop/*
+          if-no-files-found: error
+
+  build-cli:
+    name: Standalone CLI (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - label: macOS-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - label: Windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - label: Linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore Cargo build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build agent-sweep CLI binary
+        run: cargo build --release -p cleaner-cli --target ${{ matrix.target }}
+
+      - name: Archive CLI binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-cli
+          STAGE="$(mktemp -d)"
+          cp "target/${{ matrix.target }}/release/agent-sweep" "${STAGE}/agent-sweep"
+          cp README.md "${STAGE}/README.md"
+          tar -czf "dist-cli/agent-sweep-${{ matrix.target }}.tar.gz" -C "${STAGE}" agent-sweep README.md
+          ls -lh dist-cli
+
+      - name: Archive CLI binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-cli | Out-Null
+          $stage = Join-Path $env:RUNNER_TEMP "agent-sweep-cli"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\agent-sweep.exe" "$stage\agent-sweep.exe"
+          Copy-Item "README.md" "$stage\README.md"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist-cli\agent-sweep-${{ matrix.target }}.zip" -Force
+          Get-ChildItem dist-cli
+
+      - name: Upload CLI archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.label }}
+          path: dist-cli/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, Provenance & Publish Release
+    needs: [build-desktop, build-cli]
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: raw-artifacts
+
+      - name: Flatten release assets & compute unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find raw-artifacts -type f -exec cp {} release-assets/ \;
+          (cd release-assets && LC_ALL=C sha256sum * > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

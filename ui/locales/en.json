@@ -1,0 +1,536 @@
+{
+  "app": {
+    "name": "AgentSweep",
+    "tagline": "AI Disk Cleaner",
+    "demoMode": "Demo Data",
+    "demoBannerTitle": "Browser Preview (Mock Mode)",
+    "demoBannerDesc": "Tauri desktop runtime was not detected, so realistic simulated scan and cleanup data is displayed. Actions only modify in-memory demo state."
+  },
+  "nav": {
+    "overview": "Overview",
+    "treemap": "Treemap",
+    "list": "Cleanup List",
+    "history": "History & Undo",
+    "settings": "Settings"
+  },
+  "toolbar": {
+    "scan": "Scan Now",
+    "rescan": "Rescan",
+    "cancel": "Cancel Scan",
+    "scanning": "Scanning workspaces & AI caches…",
+    "activeDaysPill": "Active ≤ {days}d",
+    "doctorChecking": "System Check",
+    "doctorOk": "System Ready",
+    "doctorWarn": "{count} Advisories",
+    "lastScan": "Last scan: {time} ({duration})",
+    "notScannedYet": "Not scanned yet",
+    "toggleTheme": "Toggle light / dark theme"
+  },
+  "scan": {
+    "entries": "{count} entries walked",
+    "found": "{count} targets found",
+    "cancelledToast": "Scan cancelled",
+    "completedToast": "Scan complete: {count} items found, {size} reclaimable now",
+    "failedToast": "Scan failed: {error}"
+  },
+  "categories": {
+    "all": "All Categories",
+    "agentData": "AI Agent Data",
+    "agentDataDesc": "Antigravity recordings/logs, Claude Code debug & history, Cursor/Windsurf caches",
+    "projectBuilds": "Project Builds & Worktrees",
+    "projectBuildsDesc": "node_modules, Rust target/, Python .venv, orphaned git worktrees & sandbox copies",
+    "toolCaches": "Browser, Package & MCP Caches",
+    "toolCachesDesc": "Playwright browsers, pnpm/npm/uv/Cargo caches & ephemeral MCP server caches",
+    "modelsDocker": "Local Models & Docker",
+    "modelsDockerDesc": "Ollama / HuggingFace / LM Studio weights, Docker Buildx cache & VM disks"
+  },
+  "risk": {
+    "all": "All Risk Tiers",
+    "safeRebuildable": "T1 Safe Rebuildable",
+    "cautionHistory": "T2 Caution History",
+    "highRiskExternal": "T3 High-Risk External",
+    "t1Short": "T1 Safe",
+    "t2Short": "T2 Caution",
+    "t3Short": "T3 High Risk"
+  },
+  "safety": {
+    "allow": "Allow",
+    "warn": "Warn",
+    "block": "Blocked",
+    "reasonsTitle": "Safety Gate Verdict",
+    "noReasons": "Passed all safety gates (non-system path, inactive beyond threshold, clean git/locks).",
+    "blockedHint": "Protected by safety rules and cannot be selected for deletion."
+  },
+  "safetyReasons": {
+    "live_agent_session": {
+      "message": "Active AI agent session (24h protection floor)",
+      "detail": "Agent sessions modified within the last 24 hours are strictly protected to avoid interrupting live conversations."
+    },
+    "active_session_floor": {
+      "message": "Within 24h active session protection floor",
+      "detail": "Recently touched AI agent state is protected unconditionally."
+    },
+    "recently_active_agent_data": {
+      "message": "Recently active AI agent data",
+      "detail": "Modified within your active-days window; verify you no longer need this history."
+    },
+    "active_project": {
+      "message": "Active project (within active-days threshold)",
+      "detail": "Recent file edits or git commits fall inside your configured active-days protection window."
+    },
+    "recently_active": {
+      "message": "Recently active (within active-days threshold)",
+      "detail": "Modified within your configured active-days protection window."
+    },
+    "active_process": {
+      "message": "Owning app or process is currently running",
+      "detail": "Quit the associated desktop app or CLI tool before cleaning this target."
+    },
+    "process_running": {
+      "message": "Owning process is currently running",
+      "detail": "Quit the running app before attempting cleanup."
+    },
+    "process_cwd_lock": {
+      "message": "Running process is using this project as its CWD",
+      "detail": "An active process currently has its working directory inside this project."
+    },
+    "process_cmdline_lock": {
+      "message": "Running process command line references this path",
+      "detail": "An active process appears to be operating on this target."
+    },
+    "windows_file_lock": {
+      "message": "File is locked by an active Windows process",
+      "detail": "Close the owning IDE, terminal, or daemon before retrying."
+    },
+    "locked_file": {
+      "message": "Target file is locked by another process",
+      "detail": "Close programs using this file and rescan."
+    },
+    "active_sqlite_wal": {
+      "message": "SQLite WAL Active — Never Raw-Delete",
+      "detail": "Active -wal/-shm files detected. Quit the app completely and run offline SQLite VACUUM."
+    },
+    "sqlite_wal_active": {
+      "message": "SQLite WAL Active — Never Raw-Delete",
+      "detail": "Raw deletion breaks auth/state. Quit the app completely and run offline sqlite3 VACUUM."
+    },
+    "git_index_lock": {
+      "message": "Git .git/index.lock detected",
+      "detail": "A git operation may be in progress; blocked to protect repository integrity."
+    },
+    "lockfile_present": {
+      "message": "Active lockfile detected",
+      "detail": "A runtime lockfile (e.g. SingletonLock) is present in this directory."
+    },
+    "live_pid_lock": {
+      "message": "Active PID lockfile detected",
+      "detail": "Lockfile references a live running process."
+    },
+    "git_dirty_worktree": {
+      "message": "Dirty Git Worktree (uncommitted changes)",
+      "detail": "Uncommitted edits or untracked files were detected; blocked to prevent code loss."
+    },
+    "dirty_git_worktree": {
+      "message": "Dirty Git Worktree",
+      "detail": "Uncommitted changes, untracked files, or unpushed commits detected."
+    },
+    "git_unpushed_commits": {
+      "message": "Unpushed Git commits present",
+      "detail": "Push local commits to your remote before removing this worktree."
+    },
+    "unpushed_git_commits": {
+      "message": "Unpushed Git commits present",
+      "detail": "Local branch is ahead of upstream or has no remote tracking branch."
+    },
+    "git_in_progress_op": {
+      "message": "Git merge / rebase / cherry-pick in progress",
+      "detail": "Blocked while an in-progress git operation is active."
+    },
+    "git_worktree_locked": {
+      "message": "Git worktree is locked (git worktree lock)",
+      "detail": "Unlock the worktree explicitly before removal."
+    },
+    "git_unborn_head": {
+      "message": "Git repository has unborn HEAD (no commits yet)",
+      "detail": "Protected conservatively to avoid losing initial work."
+    },
+    "git_unreachable_head": {
+      "message": "Detached HEAD with no upstream backup",
+      "detail": "Detached commits could be lost if removed."
+    },
+    "git_stash_present": {
+      "message": "Git stash entries exist in repository",
+      "detail": "Review or clear git stash entries before removing."
+    },
+    "git_error": {
+      "message": "Git status check failed (fail-closed protection)",
+      "detail": "Could not verify worktree cleanliness; blocked safely."
+    },
+    "protected_credential": {
+      "message": "Protected credential or configuration file",
+      "detail": "Matched immutable DO-NOT-DELETE guardrails (auth/tokens/.env/settings.json)."
+    },
+    "embedded_protected_credential": {
+      "message": "Directory contains protected credential or secret file",
+      "detail": "Found .env, keys, or auth config inside this target; entire directory blocked."
+    },
+    "whitelisted_path": {
+      "message": "Protected by user whitelist path",
+      "detail": "Matched an entry in your configured whitelist."
+    },
+    "whitelisted_glob": {
+      "message": "Protected by user whitelist glob pattern",
+      "detail": "Matched a glob rule in your configured whitelist."
+    },
+    "whitelisted": {
+      "message": "Protected by user whitelist",
+      "detail": "Manage whitelist paths and patterns in Settings."
+    },
+    "ignore_sentinel": {
+      "message": "Protected by .agent-cleaner-ignore sentinel",
+      "detail": "An ignore sentinel file protects this directory tree."
+    },
+    "symlink_escape": {
+      "message": "Symlink or junction escapes workspace boundary",
+      "detail": "Blocked to prevent deleting external link targets."
+    },
+    "symlink_target": {
+      "message": "Target is a symlink or NTFS junction",
+      "detail": "Symlink targets are never followed or deleted."
+    },
+    "macos_sip_or_immutable": {
+      "message": "Protected by macOS SIP or immutable flags",
+      "detail": "System-restricted or immutable file flags are set."
+    },
+    "cloud_placeholder": {
+      "message": "Evicted cloud placeholder (iCloud / OneDrive)",
+      "detail": "Skipped with zero hydration to avoid cloud downloads."
+    },
+    "stale_target": {
+      "message": "Target changed since scan (TOCTOU guard)",
+      "detail": "File identity or modification time changed; please rescan."
+    },
+    "forbidden_system_root": {
+      "message": "Forbidden OS system directory",
+      "detail": "Hardcoded OS protection blacklist."
+    },
+    "forbidden_home_root": {
+      "message": "Forbidden user home root directory",
+      "detail": "User home root is never eligible for cleanup."
+    },
+    "forbidden_sensitive_home_dir": {
+      "message": "Protected personal directory (Desktop / Documents / SSH)",
+      "detail": "Sensitive personal directories are unconditionally protected."
+    },
+    "forbidden_home_container": {
+      "message": "Protected application container root",
+      "detail": "Only explicit cache subdirectories may be cleaned."
+    },
+    "root_self_target": {
+      "message": "Target equals configured scan root",
+      "detail": "Scan root folders themselves cannot be deleted."
+    },
+    "invalid_path": {
+      "message": "Invalid path",
+      "detail": "Blocked by canonical path validation."
+    },
+    "path_traversal": {
+      "message": "Path traversal segment (..) rejected",
+      "detail": "Unsafe relative segments are forbidden."
+    },
+    "relative_path": {
+      "message": "Relative path rejected",
+      "detail": "Only canonical absolute paths are permitted."
+    },
+    "parent_canonicalize_failed": {
+      "message": "Failed to canonicalize parent path",
+      "detail": "Could not verify real filesystem location."
+    },
+    "root_canonicalize_failed": {
+      "message": "Failed to canonicalize scan root",
+      "detail": "Could not confirm containment within a configured scan root."
+    },
+    "metadata_error": {
+      "message": "Unable to read file metadata",
+      "detail": "Skipped safely under fail-closed policy."
+    },
+    "recycle_bin_disabled": {
+      "message": "System Recycle Bin / Trash unavailable",
+      "detail": "Will never silently fall back to permanent deletion."
+    },
+    "recycle_bin_capacity_exceeded": {
+      "message": "Target exceeds Recycle Bin capacity limit",
+      "detail": "Opt in to Permanent Delete with double confirmation if desired."
+    },
+    "recycle_bin_unsupported": {
+      "message": "Trash move unsupported on this filesystem",
+      "detail": "Cross-mount or unsupported Trash volume."
+    },
+    "caution_history": {
+      "message": "Contains per-edit rewind backups & history",
+      "detail": "Moving to Trash preserves recovery until Trash is emptied."
+    },
+    "worktree_clean_pushed": {
+      "message": "Clean pushed orphaned Git worktree",
+      "detail": "No uncommitted edits or unpushed commits detected via GIT_OPTIONAL_LOCKS=0."
+    },
+    "high_risk_model": {
+      "message": "Large local LLM model weights",
+      "detail": "Removing requires re-downloading multi-GB weights; auth tokens and configs are preserved."
+    },
+    "large_llm_weight": {
+      "message": "Large local LLM model weights",
+      "detail": "Opt-in removal; requires re-downloading if needed again."
+    },
+    "sparse_vm_disk": {
+      "message": "Sparse VM disk image (advisory only — never delete directly)",
+      "detail": "Run docker prune first, then follow the safe compaction steps to reclaim host space."
+    },
+    "advisory_only": {
+      "message": "Manual maintenance / compaction guidance only",
+      "detail": "Not auto-deleted; preview to inspect safe compaction instructions."
+    }
+  },
+  "doctorNotices": {
+    "macos_fda_missing": {
+      "title": "Full Disk Access not granted",
+      "detail": "Core AI agent caches (~/.gemini, ~/.claude, ~/.codex, ~/.cargo, and scan roots) still scan normally while TCC-protected ~/Library folders are skipped. Grant access in System Settings → Privacy & Security → Full Disk Access."
+    },
+    "scan_roots_empty": {
+      "title": "No project workspace scan roots configured",
+      "detail": "Add one or more project folders (e.g. ~/Projects, ~/Code) in Settings to scan node_modules, target/, and .venv directories."
+    },
+    "vm_disk_compaction": {
+      "title": "Container virtual disk image detected (Docker.raw / VHDX)",
+      "detail": "Never delete VM disk files directly. Run docker system prune first, then compact via Docker Desktop Troubleshoot/restart or WSL2 Optimize-VHD."
+    },
+    "apfs_cow_awareness": {
+      "title": "APFS Clone & Sparse File Detection Active",
+      "detail": "Physical block accounting (st_blocks × 512) and hardlink inode deduplication keep reclaimable space numbers honest."
+    }
+  },
+  "strategy": {
+    "trash": "Move to Trash",
+    "permanentOptIn": "Opt-in Permanent",
+    "delegateCli": "Delegate CLI",
+    "vacuumOffline": "Offline VACUUM",
+    "advisoryOnly": "Advisory Only"
+  },
+  "selection": {
+    "reclaimableNow": "reclaimable now",
+    "selectSafeT1": "Select Safe T1",
+    "clear": "Clear",
+    "previewCleanup": "Preview Cleanup",
+    "sharedNote": "+ {size} shared/hardlinked (freed only when all links are removed)",
+    "selectedSafeToast": "Selected {count} safe T1 items ({size})"
+  },
+  "dashboard": {
+    "heroKicker": "Reclaimable Physical Disk Space",
+    "reclaimableNow": "Reclaimable Now",
+    "sharedHardlink": "Shared / Hardlinked",
+    "sharedHardlinkHint": "Hardlinks (e.g. pnpm/Cargo) only free physical blocks once every copy is removed",
+    "physicalOnDisk": "Physical On-Disk",
+    "logicalSize": "Logical Size",
+    "sparseNote": "Includes sparse files (logical > physical)",
+    "cowEstimated": "APFS CoW Estimated",
+    "cowTooltip": "Includes APFS copy-on-write clones; shared extents free only when all clones are deleted",
+    "totalFiles": "Scanned Files",
+    "viewList": "Inspect List",
+    "viewTreemap": "Open Treemap",
+    "categoryShare": "Disk Usage Breakdown by Category",
+    "topSpaceHogs": "Top Space Hogs",
+    "seeAll": "See All ({count})",
+    "itemsCount": "{count} items",
+    "fdaTitle": "macOS Full Disk Access Not Granted",
+    "fdaDesc": "Most AI agent caches scanned normally, while {count} TCC-protected location(s) were safely skipped. Grant Full Disk Access for complete visibility.",
+    "fdaButton": "Open System Settings",
+    "skippedPathsToggle": "Show skipped paths ({count})",
+    "vmAdvisoryTitle": "Container Virtual Disk Detected (Docker.raw / VHDX)",
+    "vmAdvisoryDesc": "Never delete sparse VM disk files directly. After running docker builder prune, follow the safe compaction steps to reclaim host storage.",
+    "emptyTitle": "Ready to reclaim disk space from AI coding bloat",
+    "emptyDesc": "Safely scan AI agent recordings, project build outputs, browser/package/MCP caches, and local models with dry-run previews and Trash-first protection.",
+    "startFirstScan": "Run First Scan"
+  },
+  "treemap": {
+    "allCategories": "All Categories",
+    "metricReclaimable": "Reclaimable Now",
+    "metricPhysical": "Physical On-Disk",
+    "drillHint": "Click a category header to drill down; click tiles to toggle selection",
+    "selectCategorySafe": "Select Safe in View",
+    "emptyTitle": "No visualization data yet",
+    "emptyDesc": "Run a scan first, or switch to Physical On-Disk to inspect shared/advisory targets.",
+    "tooltipPhysical": "Physical Size",
+    "tooltipLogical": "Logical Size",
+    "tooltipReclaimable": "Reclaimable Now",
+    "tooltipShared": "Shared Hardlinked",
+    "tooltipFiles": "File Count",
+    "tooltipModified": "Last Modified",
+    "tooltipSelected": "Selected for cleanup",
+    "tooltipClickSelect": "Click to toggle selection",
+    "tooltipSparse": "Sparse file"
+  },
+  "list": {
+    "searchPlaceholder": "Search name, rule ID, path, tag, or safety reason…",
+    "mcpOnly": "MCP Only",
+    "hideBlocked": "Hide Blocked",
+    "sortBy": "Sort:",
+    "sortReclaimable": "Reclaimable",
+    "sortPhysical": "Physical Size",
+    "sortMtime": "Last Modified",
+    "sortName": "Name",
+    "sortRisk": "Risk Tier",
+    "colTarget": "Target & Path",
+    "colCategory": "Category",
+    "colRisk": "Risk",
+    "colSafety": "Safety",
+    "colSize": "Reclaimable / Physical",
+    "colModified": "Modified",
+    "colActions": "Actions",
+    "reveal": "Reveal in Finder / Explorer",
+    "whitelist": "Add to Whitelist",
+    "whitelistedToast": "Added to whitelist: {path}",
+    "revealFailed": "Could not reveal path: {error}",
+    "filesUnit": "{count} files",
+    "sharedSub": "Shared {size}",
+    "advisorySub": "Advisory",
+    "noMatchesTitle": "No items match your active filters",
+    "noMatchesDesc": "Try clearing your search query, toggling off MCP Only, or showing blocked items.",
+    "resetFilters": "Reset Filters"
+  },
+  "preview": {
+    "title": "Dry-Run Cleanup Preview",
+    "subtitle": "Plan SHA-256 verified — no files are touched until you confirm",
+    "buildingPlan": "Building immutable dry-run plan & verifying TOCTOU identities…",
+    "modeTrash": "Move to Trash (Default)",
+    "modeTrashDesc": "Safe, fast OS Trash move with audit journal & undo restore",
+    "modePermanent": "Permanent Delete (Opt-in)",
+    "modePermanentDesc": "Irreversibly removes files bypassing Trash; useful for huge trees",
+    "kpiTargets": "Targets",
+    "kpiReclaimable": "Reclaimable Now",
+    "kpiShared": "Shared / Warns",
+    "permanentWarningTitle": "Danger: Permanent Deletion Cannot Be Undone",
+    "permanentWarningDesc": "Selected files and directories will be permanently erased from disk, bypassing Trash and Undo restore.",
+    "permanentCheckbox": "I have reviewed every target path below and accept permanent deletion",
+    "permanentInputLabel": "Type DELETE to unlock permanent deletion:",
+    "sectionFiles": "Files & Directories ({count})",
+    "sectionCli": "Delegated Safe CLI Commands ({count})",
+    "sectionAdvisory": "Offline VACUUM & VM Compaction Guidance ({count})",
+    "copyCmd": "Copy",
+    "copiedToast": "Command copied to clipboard",
+    "executeTrash": "Move to Trash",
+    "executePermanent": "Permanently Delete",
+    "executing": "Executing cleanup plan…",
+    "cancel": "Cancel",
+    "close": "Close",
+    "resultTitle": "Cleanup Complete",
+    "resultFreed": "Total Space Freed",
+    "resultSucceeded": "{count} succeeded",
+    "resultSkipped": "{count} skipped",
+    "resultFailed": "{count} failed",
+    "viewHistory": "View History & Undo",
+    "rescanNow": "Rescan Disk",
+    "planError": "Failed to build cleanup plan: {error}",
+    "execError": "Cleanup execution failed: {error}",
+    "noExecutableItems": "This selection contains advisory-only items with no automated file deletion."
+  },
+  "guidance": {
+    "cursor_state_vscdb_vacuum": {
+      "title": "Cursor state.vscdb Offline SQLite VACUUM",
+      "steps": "Never raw-delete state.vscdb (it breaks auth and causes infinite Loading Chat). Quit Cursor completely, then run: sqlite3 \"~/Library/Application Support/Cursor/User/globalStorage/state.vscdb\" \"VACUUM;\""
+    },
+    "sqlite_vacuum_offline": {
+      "title": "Offline SQLite Database Compaction (VACUUM)",
+      "steps": "Quit the owning app completely and confirm no active -wal/-shm files remain before running sqlite3 <db> \"VACUUM;\" to reclaim free pages."
+    },
+    "docker_raw_macos": {
+      "title": "macOS Docker Desktop (Docker.raw) Compaction",
+      "steps": "Run docker builder prune -f and docker image prune -f first, then restart Docker Desktop or use Troubleshoot to trigger fstrim. Never delete Docker.raw directly."
+    },
+    "orbstack_macos": {
+      "title": "macOS OrbStack (data.img) Storage Trim",
+      "steps": "OrbStack auto-trims sparse storage after docker prune. If space has not shrunk yet, inspect OrbStack → Storage."
+    },
+    "colima_macos": {
+      "title": "macOS Colima Virtual Disk Guidance",
+      "steps": "Colima raw disk images do not shrink automatically after prune. Back up volumes first if you decide to manually reset with colima stop && colima delete."
+    },
+    "wsl2_vhdx_windows": {
+      "title": "Windows WSL2 / Docker (ext4.vhdx) Compaction",
+      "steps": "After docker prune, open elevated PowerShell, run wsl --shutdown, then run Optimize-VHD -Path <vhdx-path> -Mode Full (or diskpart compact vdisk on Windows Home)."
+    },
+    "generic_advisory": {
+      "title": "Manual Maintenance Advisory (Read-Only)",
+      "steps": "This target is a sparse VM disk or sensitive database and is never auto-deleted. Follow the tool's official compaction instructions."
+    }
+  },
+  "settings": {
+    "scanRootsTitle": "Scan Roots",
+    "scanRootsDesc": "Workspace folders scanned for project build artifacts & worktrees (in addition to standard AI/tool caches). System root is never scanned.",
+    "addFolder": "Choose Folder…",
+    "addPathPlaceholder": "Enter absolute path, e.g. ~/Projects",
+    "addBtn": "Add",
+    "removeBtn": "Remove",
+    "activeDaysTitle": "Recent Active-Days Protection",
+    "activeDaysDesc": "Projects and agent sessions modified within this window are protected or flagged with an active warning.",
+    "activeDaysUnit": "{days} days",
+    "whitelistTitle": "Protected Whitelist & Globs",
+    "whitelistDesc": "Matching paths and glob patterns are always blocked from cleanup.",
+    "whitelistPaths": "Whitelisted Paths",
+    "whitelistGlobs": "Whitelist Glob Patterns",
+    "globPlaceholder": "e.g. **/production/** or **/*.keep",
+    "categoriesTitle": "Enabled Scan Categories",
+    "categoriesDesc": "Choose which bloat categories are included when running scans.",
+    "appearanceTitle": "Language & Appearance",
+    "appearanceDesc": "Applies immediately and persists to local AgentSweep config.",
+    "languageLabel": "Display Language",
+    "langAuto": "Auto (System)",
+    "themeLabel": "Color Theme",
+    "themeSystem": "System",
+    "themeDark": "Dark",
+    "themeLight": "Light",
+    "doctorTitle": "System Doctor Diagnostics",
+    "doctorDesc": "Checks OS permissions, disk volume free space, and available external CLIs for safe delegation.",
+    "refreshDoctor": "Re-run Check",
+    "osPlatform": "Platform",
+    "fdaStatus": "Full Disk Access",
+    "fdaGranted": "Granted",
+    "fdaMissing": "Not Granted",
+    "fdaNotApplicable": "N/A (non-macOS)",
+    "cliTools": "Detected CLI Tools",
+    "diskVolumes": "Disk Volumes",
+    "volumeFree": "{avail} free of {total}",
+    "noticesTitle": "Diagnostic Notices",
+    "savedToast": "Settings saved",
+    "saveFailedToast": "Failed to save settings: {error}",
+    "emptyList": "No entries configured"
+  },
+  "history": {
+    "title": "Audit Journal & Undo Restore",
+    "subtitle": "Every Trash move, deletion, and delegated CLI run is recorded in the local JSONL audit log",
+    "refresh": "Refresh",
+    "undoRun": "Undo / Restore from Trash",
+    "undoing": "Restoring…",
+    "undoDoneToast": "Restore finished: {restored} restored, {failed} failed",
+    "undoFailedToast": "Restore failed: {error}",
+    "runId": "Run",
+    "freedLabel": "{size} freed",
+    "entriesCount": "{count} entries",
+    "statusTrashed": "Trashed",
+    "statusDeleted": "Deleted",
+    "statusDelegated": "CLI Delegated",
+    "statusRestored": "Restored",
+    "statusSkipped": "Skipped",
+    "statusFailed": "Failed",
+    "emptyTitle": "No cleanup runs recorded yet",
+    "emptyDesc": "Completed cleanups will appear here grouped by run with one-click Trash restore."
+  },
+  "time": {
+    "justNow": "just now",
+    "minutesAgo": "{n}m ago",
+    "hoursAgo": "{n}h ago",
+    "daysAgo": "{n}d ago",
+    "weeksAgo": "{n}w ago",
+    "monthsAgo": "{n}mo ago",
+    "yearsAgo": "{n}y ago"
+  }
+}
