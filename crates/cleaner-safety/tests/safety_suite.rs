@@ -1055,6 +1055,7 @@ fn real_git_dirty_worktree_7_cases_and_index_mtime_immutability() {
     run_git(&main_repo, &["init", "-b", "main"]);
     run_git(&main_repo, &["config", "user.name", "Test Bot"]);
     run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+    run_git(&main_repo, &["config", "core.autocrlf", "false"]);
     fs::write(main_repo.join("README.md"), "# AgentSweep\n").unwrap();
     run_git(&main_repo, &["add", "README.md"]);
     run_git(&main_repo, &["commit", "-m", "initial commit"]);

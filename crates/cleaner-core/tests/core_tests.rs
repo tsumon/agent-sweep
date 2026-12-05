@@ -278,6 +278,30 @@ fn serde_camelcase_contract_matches_ui_ipc() {
     assert_eq!(undo_val["failedCount"], 0);
 }
 
+#[cfg(windows)]
+fn mark_windows_file_sparse(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    // `FSCTL_SET_SPARSE` (CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_SPECIAL_ACCESS))
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `file` is an open handle with write access and `bytes_returned` is valid.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0, "DeviceIoControl(FSCTL_SET_SPARSE) failed");
+}
+
 #[test]
 fn sparse_file_reports_physical_less_than_logical() {
     let dir = TempDir::new().unwrap();
@@ -285,6 +309,10 @@ fn sparse_file_reports_physical_less_than_logical() {
 
     {
         let mut f = File::create(&sparse_path).unwrap();
+        // On Windows NTFS, sparse allocation requires opting in with `FSCTL_SET_SPARSE`
+        // before seeking past EOF; otherwise NTFS physically allocates all 16 MiB of zeros.
+        #[cfg(windows)]
+        mark_windows_file_sparse(&f);
         // Create a 16 MiB hole and write 16 bytes at the end.
         f.seek(SeekFrom::Start(16 * 1024 * 1024)).unwrap();
         f.write_all(b"agentsweep-tail!").unwrap();
