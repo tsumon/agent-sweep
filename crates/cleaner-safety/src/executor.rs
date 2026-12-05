@@ -815,6 +815,7 @@ pub fn validate_delegated_cli(program: &str, args: &[String]) -> Result<(), Stri
 /// - Linux: catches `CrossesDevices` (`EXDEV`) explicitly and never falls back to permanent delete.
 /// - Windows: surfaces exact Restart Manager locker PIDs on sharing/lock violations.
 fn trash_path_os(canonical_path: &Path) -> Result<Option<String>, String> {
+    #[allow(unused_mut)]
     let mut ctx = trash::TrashContext::new();
     #[cfg(target_os = "macos")]
     {

@@ -1675,6 +1675,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use cleaner_core::{AppConfig, MountGuard, ScanOptions, StaticPathProvider};
+    #[allow(deprecated)]
     use filetime::{FileTime, set_file_mtime};
     use tempfile::TempDir;
 
@@ -1697,6 +1698,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn antigravity_recent_vs_aged_brain_and_protected_files() {
         let tmp = TempDir::new().unwrap();
         let provider = StaticPathProvider::from_root(tmp.path());

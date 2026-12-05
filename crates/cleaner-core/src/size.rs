@@ -319,7 +319,7 @@ pub fn physical_file_size(path: &Path, meta: &fs::Metadata) -> u64 {
     #[cfg(windows)]
     {
         use filesize::PathExt;
-        path.size_on_disk_fast(meta).unwrap_or_else(|_| meta.len())
+        path.size_on_disk_fast(meta).unwrap_or(meta.len())
     }
 }
 

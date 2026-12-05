@@ -698,6 +698,7 @@ mod tests {
         RuleCandidate, SafetyDecision, ScanItem, StaticPathProvider,
     };
     use cleaner_safety::{MockProcessInspector, PlanBuilder, PlanExecutor};
+    #[allow(deprecated)]
     use filetime::{FileTime, set_file_mtime};
     use tempfile::TempDir;
 
@@ -774,6 +775,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn plan_cache_execution_and_scan_pruning_isolated() {
         let (_tmp, state, provider) = sample_state_with_tmp();
         let proj = provider.home.join("Projects").join("old-demo");

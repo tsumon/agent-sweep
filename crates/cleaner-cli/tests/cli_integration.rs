@@ -123,6 +123,7 @@ impl IsolatedEnv {
             for p in [
                 &dep_file, &dep_dir, &nm_dir, &src_file, &src_dir, &pkg_json, &project,
             ] {
+                #[allow(deprecated)]
                 filetime::set_file_mtime(p, ft).expect("set backdated mtime");
             }
         }
@@ -499,7 +500,9 @@ fn scan_all_categories_without_category_flag_and_include_caution_and_whitelist_i
     fs::write(&transcript, vec![b'a'; 4096]).expect("write fake transcript");
     let old_time = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
     let ft = FileTime::from_system_time(old_time);
+    #[allow(deprecated)]
     filetime::set_file_mtime(&transcript, ft).expect("backdate transcript");
+    #[allow(deprecated)]
     filetime::set_file_mtime(&claude_proj, ft).expect("backdate claude proj dir");
 
     let old_nm_canon = canonical_or_self(&old_nm);

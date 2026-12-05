@@ -21,6 +21,7 @@ use cleaner_safety::{
     RecycleBinPreflight, RunningProcess, evaluate_recycle_bin_limits, is_protected_credential_name,
     run_doctor_with_provider, validate_delegated_cli,
 };
+#[allow(deprecated)]
 use filetime::{FileTime, set_file_mtime};
 use tempfile::TempDir;
 use walkdir::WalkDir;
@@ -32,6 +33,7 @@ fn fixed_clock() -> Arc<FixedClock> {
     Arc::new(FixedClock::from_ms(FIXED_NOW_MS))
 }
 
+#[allow(deprecated)]
 fn set_mtime_ms(path: &Path, epoch_ms: i64) {
     let secs = epoch_ms.div_euclid(1_000);
     let nanos = (epoch_ms.rem_euclid(1_000) as u32) * 1_000_000;
