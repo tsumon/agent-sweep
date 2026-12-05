@@ -9,24 +9,28 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cleaner_core::{
-    Category, CleanStrategy, DiscoveryContext, InodeTracker, MeasureOptions, RiskTier,
-    RuleCandidate, RuleDetector, SizeBreakdown, deduplicate_candidates, measure_path,
-    metadata_mtime_ms, physical_file_size,
+    Category, CleanStrategy, DiscoveryContext, RiskTier, RuleCandidate, RuleDetector,
+    SizeBreakdown, deduplicate_candidates, metadata_mtime_ms, physical_file_size,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::paths::{
-    TargetOs, dedup_paths, env_path, is_real_dir, is_real_file, measure_advisory_file,
-    os_app_support_bases, os_cache_bases, resolve_env_or_defaults, windows_local_appdata_dir,
-    xdg_cache_home,
+    TargetOs, dedup_paths, env_path, is_real_dir, is_real_file, measure_advisory_dir,
+    measure_advisory_file, os_app_support_bases, os_cache_bases, resolve_env_or_defaults,
+    windows_local_appdata_dir, xdg_cache_home,
 };
 
 /// Injectable runtime CLI probe for Docker & Ollama so unit tests never invoke host daemons.
 pub trait RuntimeProbe: Send + Sync {
     /// Runs `docker system df --format json` with a short timeout and returns stdout if available.
     fn docker_system_df(&self) -> Option<String>;
+    /// Runs `docker buildx du` with a short timeout to surface non-default Buildx
+    /// container-builder caches invisible to `docker system df`.
+    fn docker_buildx_du(&self) -> Option<String> {
+        None
+    }
     /// Runs `ollama list` with a short timeout as a fallback when no local manifests were parsed.
     fn ollama_list(&self) -> Option<String>;
 }
@@ -44,6 +48,10 @@ impl RuntimeProbe for CliRuntimeProbe {
         )
     }
 
+    fn docker_buildx_du(&self) -> Option<String> {
+        run_cli_with_timeout("docker", &["buildx", "du"], Duration::from_secs(3))
+    }
+
     fn ollama_list(&self) -> Option<String> {
         run_cli_with_timeout("ollama", &["list"], Duration::from_secs(2))
     }
@@ -55,6 +63,10 @@ pub struct NoopRuntimeProbe;
 
 impl RuntimeProbe for NoopRuntimeProbe {
     fn docker_system_df(&self) -> Option<String> {
+        None
+    }
+
+    fn docker_buildx_du(&self) -> Option<String> {
         None
     }
 
@@ -80,6 +92,14 @@ pub struct DockerDfRow {
     pub reclaimable_bytes: u64,
     pub total_count: u64,
     pub active_count: u64,
+}
+
+/// Parsed disk usage summary from `docker buildx du`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerBuildxDuSummary {
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub entry_count: u64,
 }
 
 /// Discovers local LLM weights/caches (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM),
@@ -123,13 +143,31 @@ impl RuleDetector for ModelsDockerDetector {
             return Vec::new();
         }
 
+        let probe = self.probe.as_ref();
+        let os = self.os;
+
+        // Run Ollama and Docker (`system df` + `buildx du`) probes concurrently via `rayon::join`.
+        let (mut ollama_items, mut docker_items) = rayon::join(
+            || {
+                let mut local = Vec::new();
+                detect_ollama(ctx, os, probe, &mut local);
+                local
+            },
+            || {
+                let mut local = Vec::new();
+                detect_docker_cli(probe, &mut local);
+                local
+            },
+        );
+
         let mut out = Vec::new();
-        detect_ollama(ctx, self.os, self.probe.as_ref(), &mut out);
+        out.append(&mut ollama_items);
         detect_huggingface(ctx, self.os, &mut out);
         detect_lm_studio(ctx, self.os, &mut out);
         detect_llama_cpp(ctx, self.os, &mut out);
         detect_vllm(ctx, self.os, &mut out);
-        detect_docker_cli(self.probe.as_ref(), &mut out);
+        detect_pytorch_triton_and_audio_vision(ctx, self.os, &mut out);
+        out.append(&mut docker_items);
         detect_vm_disks_advisory(ctx, self.os, &mut out);
 
         deduplicate_candidates(out)
@@ -782,6 +820,256 @@ fn detect_vllm(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandi
     }
 }
 
+/// 4.4b PyTorch / TorchInductor (`T1`), Triton GPU kernel cache (`T1`),
+/// and OpenAI Whisper / CLIP model weight caches (`T3`).
+fn detect_pytorch_triton_and_audio_vision(
+    ctx: &DiscoveryContext<'_>,
+    os: TargetOs,
+    out: &mut Vec<RuleCandidate>,
+) {
+    // PyTorch (`$TORCH_HOME` / `~/.cache/torch`) -> T1
+    let mut torch_defaults = Vec::new();
+    match os {
+        TargetOs::MacOs | TargetOs::Linux => {
+            if let Some(cache) = xdg_cache_home(ctx.paths) {
+                torch_defaults.push(cache.join("torch"));
+            }
+            if let Some(home) = ctx.paths.home_dir() {
+                torch_defaults.push(home.join(".cache").join("torch"));
+            }
+        }
+        TargetOs::Windows => {
+            if let Some(home) = ctx.paths.home_dir() {
+                torch_defaults.push(home.join(".cache").join("torch"));
+            }
+        }
+    }
+    for dir in resolve_env_or_defaults(ctx.paths, &["TORCH_HOME"], torch_defaults) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "models.pytorch.cache",
+                    "PyTorch hub & compiled extensions cache",
+                    Category::ModelsDocker,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["models", "pytorch", "cache"])
+                .with_active_processes(["python", "python3"]),
+            );
+        }
+    }
+
+    // TorchInductor compile cache (`$TORCHINDUCTOR_CACHE_DIR` or `<temp_dir>/torchinductor_*`) -> T1
+    let mut inductor_dirs = Vec::new();
+    if let Some(override_dir) = env_path(ctx.paths, "TORCHINDUCTOR_CACHE_DIR") {
+        inductor_dirs.push(override_dir);
+    } else {
+        let temp = ctx.paths.temp_dir();
+        if is_real_dir(&temp)
+            && let Ok(entries) = fs::read_dir(&temp)
+        {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                if fname
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("torchinductor_"))
+                {
+                    let path = entry.path();
+                    if is_real_dir(&path) {
+                        inductor_dirs.push(path);
+                    }
+                }
+            }
+        }
+    }
+    for dir in dedup_paths(inductor_dirs) {
+        if is_real_dir(&dir) {
+            let label = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("torchinductor");
+            out.push(
+                RuleCandidate::new(
+                    "models.pytorch.inductor",
+                    format!("PyTorch TorchInductor cache ({label})"),
+                    Category::ModelsDocker,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["models", "pytorch", "inductor", "cache"])
+                .with_active_processes(["python", "python3"]),
+            );
+        }
+    }
+
+    // Triton GPU kernel compile cache (`$TRITON_CACHE_DIR` / `~/.triton/cache`) -> T1
+    let triton_defaults = ctx
+        .paths
+        .home_dir()
+        .map(|h| vec![h.join(".triton").join("cache")])
+        .unwrap_or_default();
+    for dir in resolve_env_or_defaults(ctx.paths, &["TRITON_CACHE_DIR"], triton_defaults) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "models.triton.cache",
+                    "Triton GPU kernel compile cache",
+                    Category::ModelsDocker,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["models", "triton", "cache"])
+                .with_active_processes(["python", "python3"]),
+            );
+        }
+    }
+
+    // OpenAI Whisper & CLIP cached model weights (`~/.cache/whisper`, `~/.cache/clip`) -> T3
+    for (subdir, rule_id, label, tag, procs) in [
+        (
+            "whisper",
+            "models.whisper.cache",
+            "OpenAI Whisper cached model weights",
+            "whisper",
+            &["whisper", "python", "python3"][..],
+        ),
+        (
+            "clip",
+            "models.clip.cache",
+            "CLIP cached model weights",
+            "clip",
+            &["python", "python3"][..],
+        ),
+    ] {
+        let mut defaults = Vec::new();
+        match os {
+            TargetOs::MacOs | TargetOs::Linux => {
+                if let Some(cache) = xdg_cache_home(ctx.paths) {
+                    defaults.push(cache.join(subdir));
+                }
+                if let Some(home) = ctx.paths.home_dir() {
+                    defaults.push(home.join(".cache").join(subdir));
+                }
+            }
+            TargetOs::Windows => {
+                if let Some(home) = ctx.paths.home_dir() {
+                    defaults.push(home.join(".cache").join(subdir));
+                }
+            }
+        }
+        for dir in dedup_paths(defaults) {
+            if is_real_dir(&dir) {
+                out.push(
+                    RuleCandidate::new(
+                        rule_id,
+                        label,
+                        Category::ModelsDocker,
+                        RiskTier::HighRiskExternal,
+                        dir,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["models", tag])
+                    .with_active_processes(procs.iter().copied())
+                    .with_selected_by_default(false),
+                );
+            }
+        }
+    }
+}
+
+/// Pure parser for `docker buildx du` tabular output, supporting both summary lines
+/// (`Reclaimable:` / `Total:`) and individual `ID RECLAIMABLE SIZE ...` cache records.
+pub fn parse_docker_buildx_du(output: &str) -> Option<DockerBuildxDuSummary> {
+    let mut summary_reclaimable: Option<u64> = None;
+    let mut summary_total: Option<u64> = None;
+    let mut row_reclaimable: u64 = 0;
+    let mut row_total: u64 = 0;
+    let mut entry_count: u64 = 0;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("id ") || lower.starts_with("id\t") {
+            continue;
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(line, "reclaimable:") {
+            summary_reclaimable = Some(parse_human_size_bytes(rest.trim()));
+            continue;
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(line, "total:") {
+            summary_total = Some(parse_human_size_bytes(rest.trim()));
+            continue;
+        }
+
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3
+            && (cols[1].eq_ignore_ascii_case("true") || cols[1].eq_ignore_ascii_case("false"))
+        {
+            let size_bytes =
+                if cols.len() >= 4 && cols[2].chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    parse_human_size_bytes(&format!("{} {}", cols[2], cols[3]))
+                } else {
+                    parse_human_size_bytes(cols[2])
+                };
+            entry_count = entry_count.saturating_add(1);
+            row_total = row_total.saturating_add(size_bytes);
+            if cols[1].eq_ignore_ascii_case("true") {
+                row_reclaimable = row_reclaimable.saturating_add(size_bytes);
+            }
+        }
+    }
+
+    if summary_reclaimable.is_none() && summary_total.is_none() && entry_count == 0 {
+        return None;
+    }
+
+    let reclaimable_bytes = summary_reclaimable.unwrap_or(row_reclaimable);
+    let total_bytes = summary_total.unwrap_or(row_total).max(reclaimable_bytes);
+
+    Some(DockerBuildxDuSummary {
+        total_bytes,
+        reclaimable_bytes,
+        entry_count,
+    })
+}
+
+fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len()
+        && input.is_char_boundary(prefix.len())
+        && input[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn matches_default_docker_builder(
+    df_build_cache: Option<(u64, u64)>,
+    buildx: &DockerBuildxDuSummary,
+) -> bool {
+    let Some((df_total, df_reclaim)) = df_build_cache else {
+        return false;
+    };
+    if df_reclaim == 0 {
+        return false;
+    }
+    let approx_eq = |a: u64, b: u64| -> bool {
+        let diff = a.abs_diff(b);
+        let tol = (a.max(b) / 50).max(1_000_000);
+        diff <= tol
+    };
+    approx_eq(df_reclaim, buildx.reclaimable_bytes)
+        && (df_total == 0 || approx_eq(df_total, buildx.total_bytes))
+}
+
 /// Parses `docker system df --format json` (both NDJSON lines and JSON array formats).
 pub fn parse_docker_system_df(output: &str) -> Vec<DockerDfRow> {
     let trimmed = output.trim();
@@ -884,99 +1172,141 @@ pub fn parse_human_size_bytes(raw: &str) -> u64 {
     (value * multiplier).round().clamp(0.0, u64::MAX as f64) as u64
 }
 
-/// 4.5 Docker CLI reclaimable resources via `docker system df --format json`.
+/// 4.5 Docker CLI reclaimable resources via concurrent `docker system df --format json`
+/// and `docker buildx du` (deduplicating Buildx when it matches the default Docker Builder).
 fn detect_docker_cli(probe: &dyn RuntimeProbe, out: &mut Vec<RuleCandidate>) {
-    let Some(stdout) = probe.docker_system_df() else {
-        return;
-    };
-    for row in parse_docker_system_df(&stdout) {
-        if row.reclaimable_bytes == 0 {
-            continue;
+    let (df_stdout, buildx_stdout) =
+        rayon::join(|| probe.docker_system_df(), || probe.docker_buildx_du());
+
+    let mut default_build_cache: Option<(u64, u64)> = None;
+
+    if let Some(stdout) = df_stdout {
+        for row in parse_docker_system_df(&stdout) {
+            let kind_lower = row.kind.to_ascii_lowercase();
+            if kind_lower.contains("build") {
+                default_build_cache = Some((row.total_bytes, row.reclaimable_bytes));
+            }
+            if row.reclaimable_bytes == 0 {
+                continue;
+            }
+            let size = SizeBreakdown {
+                physical_bytes: row.reclaimable_bytes,
+                logical_bytes: row.total_bytes.max(row.reclaimable_bytes),
+                reclaimable_now_bytes: row.reclaimable_bytes,
+                shared_hardlink_bytes: 0,
+                cow_estimated: false,
+                file_count: row.total_count.max(1),
+            };
+
+            let (rule_id, name, risk, args, preview, tags, selected_default): (
+                &str,
+                &str,
+                RiskTier,
+                Vec<String>,
+                &str,
+                Vec<&str>,
+                Option<bool>,
+            ) = if kind_lower.contains("build") {
+                (
+                    "docker.build_cache",
+                    "Docker BuildKit / Buildx cache",
+                    RiskTier::SafeRebuildable,
+                    vec!["builder".into(), "prune".into(), "-f".into()],
+                    "docker builder prune -f",
+                    vec!["docker", "build-cache"],
+                    None,
+                )
+            } else if kind_lower.contains("image") {
+                (
+                    "docker.dangling_images",
+                    "Docker dangling images (<none>)",
+                    RiskTier::SafeRebuildable,
+                    vec!["image".into(), "prune".into(), "-f".into()],
+                    "docker image prune -f",
+                    vec!["docker", "images"],
+                    None,
+                )
+            } else if kind_lower.contains("container") {
+                (
+                    "docker.stopped_containers",
+                    "Docker stopped containers",
+                    RiskTier::CautionHistory,
+                    vec!["container".into(), "prune".into(), "-f".into()],
+                    "docker container prune -f",
+                    vec!["docker", "containers"],
+                    Some(false),
+                )
+            } else if kind_lower.contains("volume") {
+                (
+                    "docker.unused_volumes",
+                    "Docker unused volumes (HIGH RISK — may contain DB data!)",
+                    RiskTier::HighRiskExternal,
+                    vec!["volume".into(), "prune".into(), "-f".into()],
+                    "docker volume prune -f",
+                    vec!["docker", "volumes", "high-risk"],
+                    Some(false),
+                )
+            } else {
+                continue;
+            };
+
+            let virtual_path = PathBuf::from(format!("docker://{rule_id}"));
+            let mut cand = RuleCandidate::new(
+                rule_id,
+                name,
+                Category::ModelsDocker,
+                risk,
+                &virtual_path,
+                CleanStrategy::DelegateCli {
+                    program: "docker".to_string(),
+                    args,
+                    preview_cmd: preview.to_string(),
+                },
+            )
+            .with_display_path(format!("docker://{rule_id}"))
+            .with_tags(tags)
+            .with_virtual(true)
+            .with_precomputed_size(size);
+
+            if let Some(sel) = selected_default {
+                cand = cand.with_selected_by_default(sel);
+            }
+            out.push(cand);
         }
+    }
+
+    if let Some(stdout) = buildx_stdout
+        && let Some(summary) = parse_docker_buildx_du(&stdout)
+        && summary.reclaimable_bytes > 0
+        && !matches_default_docker_builder(default_build_cache, &summary)
+    {
         let size = SizeBreakdown {
-            physical_bytes: row.reclaimable_bytes,
-            logical_bytes: row.total_bytes.max(row.reclaimable_bytes),
-            reclaimable_now_bytes: row.reclaimable_bytes,
+            physical_bytes: summary.reclaimable_bytes,
+            logical_bytes: summary.total_bytes.max(summary.reclaimable_bytes),
+            reclaimable_now_bytes: summary.reclaimable_bytes,
             shared_hardlink_bytes: 0,
             cow_estimated: false,
-            file_count: row.total_count.max(1),
+            file_count: summary.entry_count.max(1),
         };
-
-        let kind_lower = row.kind.to_ascii_lowercase();
-        let (rule_id, name, risk, args, preview, tags, selected_default): (
-            &str,
-            &str,
-            RiskTier,
-            Vec<String>,
-            &str,
-            Vec<&str>,
-            Option<bool>,
-        ) = if kind_lower.contains("build") {
-            (
-                "docker.build_cache",
-                "Docker BuildKit / Buildx cache",
+        let virtual_path = PathBuf::from("docker://docker.buildx_cache");
+        out.push(
+            RuleCandidate::new(
+                "docker.buildx_cache",
+                "Docker Buildx container builder cache",
+                Category::ModelsDocker,
                 RiskTier::SafeRebuildable,
-                vec!["builder".into(), "prune".into(), "-f".into()],
-                "docker builder prune -f",
-                vec!["docker", "build-cache"],
-                None,
+                &virtual_path,
+                CleanStrategy::DelegateCli {
+                    program: "docker".to_string(),
+                    args: vec!["buildx".into(), "prune".into(), "-f".into()],
+                    preview_cmd: "docker buildx prune -f".to_string(),
+                },
             )
-        } else if kind_lower.contains("image") {
-            (
-                "docker.dangling_images",
-                "Docker dangling images (<none>)",
-                RiskTier::SafeRebuildable,
-                vec!["image".into(), "prune".into(), "-f".into()],
-                "docker image prune -f",
-                vec!["docker", "images"],
-                None,
-            )
-        } else if kind_lower.contains("container") {
-            (
-                "docker.stopped_containers",
-                "Docker stopped containers",
-                RiskTier::CautionHistory,
-                vec!["container".into(), "prune".into(), "-f".into()],
-                "docker container prune -f",
-                vec!["docker", "containers"],
-                Some(false),
-            )
-        } else if kind_lower.contains("volume") {
-            (
-                "docker.unused_volumes",
-                "Docker unused volumes (HIGH RISK — may contain DB data!)",
-                RiskTier::HighRiskExternal,
-                vec!["volume".into(), "prune".into(), "-f".into()],
-                "docker volume prune -f",
-                vec!["docker", "volumes", "high-risk"],
-                Some(false),
-            )
-        } else {
-            continue;
-        };
-
-        let virtual_path = PathBuf::from(format!("docker://{rule_id}"));
-        let mut cand = RuleCandidate::new(
-            rule_id,
-            name,
-            Category::ModelsDocker,
-            risk,
-            &virtual_path,
-            CleanStrategy::DelegateCli {
-                program: "docker".to_string(),
-                args,
-                preview_cmd: preview.to_string(),
-            },
-        )
-        .with_display_path(format!("docker://{rule_id}"))
-        .with_tags(tags)
-        .with_virtual(true)
-        .with_precomputed_size(size);
-
-        if let Some(sel) = selected_default {
-            cand = cand.with_selected_by_default(sel);
-        }
-        out.push(cand);
+            .with_display_path("docker://docker.buildx_cache")
+            .with_tags(["docker", "buildx", "build-cache"])
+            .with_virtual(true)
+            .with_precomputed_size(size),
+        );
     }
 }
 
@@ -1076,19 +1406,8 @@ fn detect_vm_disks_advisory(
                         {
                             (alt_diffdisk, Some(m))
                         } else {
-                            let tracker = InodeTracker::new();
-                            let opts = MeasureOptions {
-                                mount_guard: Some(ctx.mount_guard),
-                                cancel: Some(ctx.cancel.as_ref()),
-                                ..MeasureOptions::default()
-                            };
-                            let advisory = match measure_path(&profile_dir, &tracker, &opts) {
-                                Ok(mut m) => {
-                                    m.size.reclaimable_now_bytes = 0;
-                                    (m.size, m.last_modified_ms)
-                                }
-                                Err(_) => (SizeBreakdown::default(), 0),
-                            };
+                            let advisory =
+                                measure_advisory_dir(&profile_dir, ctx.mount_guard, ctx.cancel);
                             (profile_dir, Some(advisory))
                         };
 
@@ -1207,12 +1526,17 @@ mod tests {
 
     struct MockRuntimeProbe {
         docker_df: Option<String>,
+        docker_buildx: Option<String>,
         ollama_list: Option<String>,
     }
 
     impl RuntimeProbe for MockRuntimeProbe {
         fn docker_system_df(&self) -> Option<String> {
             self.docker_df.clone()
+        }
+
+        fn docker_buildx_du(&self) -> Option<String> {
+            self.docker_buildx.clone()
         }
 
         fn ollama_list(&self) -> Option<String> {
@@ -1416,6 +1740,7 @@ mod tests {
 "#;
         let probe = Arc::new(MockRuntimeProbe {
             docker_df: Some(mock_df.to_string()),
+            docker_buildx: None,
             ollama_list: None,
         });
 
@@ -1552,6 +1877,7 @@ mod tests {
 
         let probe = Arc::new(MockRuntimeProbe {
             docker_df: None,
+            docker_buildx: None,
             ollama_list: Some(
                 "NAME                ID              SIZE      MODIFIED\n\
                  deepseek-r1:8b      abcdef123456    4.9 GB    3 days ago\n"
@@ -1595,5 +1921,180 @@ mod tests {
                 preview_cmd: "ollama rm deepseek-r1:8b".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn parse_docker_buildx_du_and_deduplicates_default_vs_container_builder() {
+        let sample = "\
+ID                              RECLAIMABLE     SIZE            LAST ACCESSED
+abc123def456*                   true            1.45GB          2 days ago
+def789abc012                    true            250MB           5 hours ago
+xyz999aaa111                    false           500MB           1 minute ago
+Reclaimable:    1.70GB
+Total:          2.20GB
+";
+        let summary = parse_docker_buildx_du(sample).unwrap();
+        assert_eq!(summary.entry_count, 3);
+        assert_eq!(summary.reclaimable_bytes, 1_700_000_000);
+        assert_eq!(summary.total_bytes, 2_200_000_000);
+
+        // Rows-only fallback (no summary footer)
+        let rows_only = "\
+ID          RECLAIMABLE   SIZE      LAST ACCESSED
+aaa111      true          300 MB    1 day ago
+bbb222      false         200 MB    1 min ago
+";
+        let parsed_rows = parse_docker_buildx_du(rows_only).unwrap();
+        assert_eq!(parsed_rows.entry_count, 2);
+        assert_eq!(parsed_rows.reclaimable_bytes, 300_000_000);
+        assert_eq!(parsed_rows.total_bytes, 500_000_000);
+
+        // Empty / daemon error output returns None
+        assert!(parse_docker_buildx_du("ERROR: cannot connect to docker daemon").is_none());
+
+        let tmp = TempDir::new().unwrap();
+        let provider = StaticPathProvider::from_root(tmp.path());
+        let cfg = AppConfig::default_for_provider(&provider);
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        // Case 1: Buildx matches default Docker Builder cache -> MUST deduplicate!
+        let matching_df = r#"{"Active":"0","Reclaimable":"1.7GB","Size":"2.2GB","TotalCount":"3","Type":"Build Cache"}"#;
+        let matching_probe = Arc::new(MockRuntimeProbe {
+            docker_df: Some(matching_df.to_string()),
+            docker_buildx: Some(sample.to_string()),
+            ollama_list: None,
+        });
+        let items_matched =
+            ModelsDockerDetector::with_probe(TargetOs::Linux, matching_probe).detect(&ctx);
+        assert!(
+            items_matched
+                .iter()
+                .any(|c| c.rule_id == "docker.build_cache")
+        );
+        assert!(
+            !items_matched
+                .iter()
+                .any(|c| c.rule_id == "docker.buildx_cache")
+        );
+
+        // Case 2: Non-default Buildx container builder (different size from `docker system df`) -> MUST emit!
+        let zero_df = r#"{"Active":"0","Reclaimable":"0B","Size":"0B","TotalCount":"0","Type":"Build Cache"}"#;
+        let distinct_probe = Arc::new(MockRuntimeProbe {
+            docker_df: Some(zero_df.to_string()),
+            docker_buildx: Some(sample.to_string()),
+            ollama_list: None,
+        });
+        let items_distinct =
+            ModelsDockerDetector::with_probe(TargetOs::Linux, distinct_probe).detect(&ctx);
+        let buildx = items_distinct
+            .iter()
+            .find(|c| c.rule_id == "docker.buildx_cache")
+            .unwrap();
+        assert_eq!(buildx.risk_tier, RiskTier::SafeRebuildable);
+        assert_eq!(
+            buildx.precomputed_size.unwrap().reclaimable_now_bytes,
+            1_700_000_000
+        );
+        assert_eq!(
+            buildx.strategy,
+            CleanStrategy::DelegateCli {
+                program: "docker".to_string(),
+                args: vec!["buildx".into(), "prune".into(), "-f".into()],
+                preview_cmd: "docker buildx prune -f".to_string(),
+            }
+        );
+
+        // Case 3: Both non-zero default Build Cache AND distinct non-default Buildx container builder -> emit BOTH!
+        let other_df = r#"{"Active":"0","Reclaimable":"4.8GB","Size":"4.8GB","TotalCount":"9","Type":"Build Cache"}"#;
+        let both_probe = Arc::new(MockRuntimeProbe {
+            docker_df: Some(other_df.to_string()),
+            docker_buildx: Some(sample.to_string()),
+            ollama_list: None,
+        });
+        let items_both = ModelsDockerDetector::with_probe(TargetOs::Linux, both_probe).detect(&ctx);
+        assert!(items_both.iter().any(|c| c.rule_id == "docker.build_cache"));
+        assert!(
+            items_both
+                .iter()
+                .any(|c| c.rule_id == "docker.buildx_cache")
+        );
+    }
+
+    #[test]
+    fn pytorch_inductor_triton_whisper_and_clip_caches_detected() {
+        let tmp = TempDir::new().unwrap();
+        let torch_home = tmp.path().join("custom-torch");
+        let triton_cache = tmp.path().join("custom-triton");
+        fs::create_dir_all(&torch_home).unwrap();
+        fs::create_dir_all(&triton_cache).unwrap();
+
+        let provider = StaticPathProvider::from_root(tmp.path())
+            .with_env("TORCH_HOME", torch_home.to_string_lossy())
+            .with_env("TRITON_CACHE_DIR", triton_cache.to_string_lossy());
+
+        let inductor_dir = provider.temp.join("torchinductor_alice");
+        let whisper_dir = provider.home.join(".cache").join("whisper");
+        let clip_dir = provider.home.join(".cache").join("clip");
+        fs::create_dir_all(&inductor_dir).unwrap();
+        fs::create_dir_all(&whisper_dir).unwrap();
+        fs::create_dir_all(&clip_dir).unwrap();
+
+        let cfg = AppConfig::default_for_provider(&provider);
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        let items = ModelsDockerDetector::with_probe(TargetOs::Linux, Arc::new(NoopRuntimeProbe))
+            .detect(&ctx);
+
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == torch_home)
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == inductor_dir)
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == triton_cache)
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        let whisper = items.iter().find(|c| c.path == whisper_dir).unwrap();
+        assert_eq!(whisper.risk_tier, RiskTier::HighRiskExternal);
+        assert_eq!(whisper.selected_by_default, Some(false));
+
+        let clip = items.iter().find(|c| c.path == clip_dir).unwrap();
+        assert_eq!(clip.risk_tier, RiskTier::HighRiskExternal);
+        assert_eq!(clip.selected_by_default, Some(false));
+
+        // Verify default ~/.cache/torch and ~/.triton/cache when env overrides are unset
+        let default_provider = StaticPathProvider::from_root(tmp.path());
+        let default_torch = default_provider.home.join(".cache").join("torch");
+        let default_triton = default_provider.home.join(".triton").join("cache");
+        fs::create_dir_all(&default_torch).unwrap();
+        fs::create_dir_all(&default_triton).unwrap();
+        let default_cfg = AppConfig::default_for_provider(&default_provider);
+        let default_ctx = test_ctx(&default_provider, &default_cfg, &opts, &mg, &cancel);
+        let default_items =
+            ModelsDockerDetector::with_probe(TargetOs::MacOs, Arc::new(NoopRuntimeProbe))
+                .detect(&default_ctx);
+        assert!(default_items.iter().any(|c| c.path == default_torch));
+        assert!(default_items.iter().any(|c| c.path == default_triton));
     }
 }

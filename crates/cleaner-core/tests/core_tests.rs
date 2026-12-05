@@ -1,18 +1,24 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use cleaner_core::{
-    AllowAllEvaluator, AppConfig, AuditEntry, Category, CleanStrategy, CollectingSink, CoreError,
-    DeleteMode, DiskVolumeInfo, DoctorNotice, DoctorReport, DoctorToolStatus, ExecutionItemResult,
-    ExecutionItemStatus, ExecutionReport, FixedClock, InodeTracker, MeasureOptions, MountGuard,
-    NoopSink, PathProvider, PlanItem, PlanManifest, RiskTier, RuleCandidate, SafetyDecision,
-    SafetyReason, SafetyStatus, ScanCoordinator, ScanEvent, ScanItem, ScanOptions, ScanReport,
-    SizeBreakdown, StaticPathProvider, UndoReport, deduplicate_candidates,
-    detect_default_scan_roots, file_identity, is_cloud_placeholder, measure_path, parse_mountinfo,
-    reconcile_item_sizes, shorten_display_path,
+    AllowAllEvaluator, AppConfig, AuditEntry, Category, ChildEntryInfo, CleanStrategy,
+    CollectingSink, CoreError, DailySavingsPoint, DeleteMode, DiskVolumeInfo, DoctorNotice,
+    DoctorReport, DoctorToolStatus, ExecutionItemResult, ExecutionItemStatus, ExecutionReport,
+    FixedClock, InodeTracker, InspectLimits, ItemChildrenReport, MeasureOptions, MountGuard,
+    NoopSink, PathProvider, PlanItem, PlanManifest, PresetId, PresetSummary, RiskTier,
+    RuleCandidate, SafetyDecision, SafetyReason, SafetyStageCheck, SafetyStatus, SavingsStats,
+    ScanCoordinator, ScanEvent, ScanItem, ScanOptions, ScanReport, SizeBreakdown,
+    StaticPathProvider, UndoReport, deduplicate_candidates, detect_default_scan_roots,
+    evaluate_presets, file_identity, inspect_item_children, inspect_item_children_with_limits,
+    is_cloud_placeholder, measure_path, parse_mountinfo, preset_by_id,
+    recompute_report_aggregates_with_inodes, reconcile_item_sizes, shorten_display_path,
 };
 use tempfile::TempDir;
 
@@ -109,12 +115,32 @@ fn serde_camelcase_contract_matches_ui_ipc() {
         scanned_entries: 42,
         found_items: 3,
         current_path: "~/Projects/demo".into(),
+        found_reclaimable_bytes: 1_024_000,
+        found_physical_bytes: 2_048_000,
     })
     .unwrap();
     assert_eq!(ev_progress["event"], "progress");
     assert_eq!(ev_progress["scannedEntries"], 42);
     assert_eq!(ev_progress["foundItems"], 3);
     assert_eq!(ev_progress["currentPath"], "~/Projects/demo");
+    assert_eq!(ev_progress["foundReclaimableBytes"], 1_024_000);
+    assert_eq!(ev_progress["foundPhysicalBytes"], 2_048_000);
+
+    // Backward-compatible Progress deserialization without the new byte counters.
+    let legacy_progress: ScanEvent = serde_json::from_str(
+        r#"{"event":"progress","scannedEntries":7,"foundItems":1,"currentPath":"~/a"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_progress,
+        ScanEvent::Progress {
+            scanned_entries: 7,
+            found_items: 1,
+            current_path: "~/a".into(),
+            found_reclaimable_bytes: 0,
+            found_physical_bytes: 0,
+        }
+    );
 
     let ev_cancelled = serde_json::to_value(ScanEvent::Cancelled).unwrap();
     assert_eq!(ev_cancelled["event"], "cancelled");
@@ -260,6 +286,7 @@ fn serde_camelcase_contract_matches_ui_ipc() {
         action: "trash".into(),
         path: "/tmp/npx".into(),
         rule_id: "cache.npm.npx".into(),
+        category: Some(Category::ToolCaches),
         freed_bytes: 4096,
         status: "trashed".into(),
         trashed_location: Some("~/.Trash/npx".into()),
@@ -267,6 +294,139 @@ fn serde_camelcase_contract_matches_ui_ipc() {
     })
     .unwrap();
     assert_eq!(audit_val["trashedLocation"], "~/.Trash/npx");
+    assert_eq!(audit_val["category"], "toolCaches");
+
+    // Legacy JSONL audit line without `category` deserializes cleanly.
+    let legacy_audit: AuditEntry = serde_json::from_str(
+        r#"{"runId":"r0","timestamp":"2026-12-01T00:00:00Z","action":"trash","path":"/tmp/x","ruleId":"cache.npm","freedBytes":10,"status":"trashed","trashedLocation":null,"error":null}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_audit.category, None);
+
+    // SafetyStageCheck + SafetyDecision.stages serialization and backward-compatible deserialization.
+    let staged = SafetyDecision::warn(vec![SafetyReason::new("caution_history", "history")])
+        .with_stages(vec![
+            SafetyStageCheck::pass(1, "path_containment"),
+            SafetyStageCheck::new(
+                4,
+                "activity_floor",
+                SafetyStatus::Warn,
+                vec!["caution_history".into()],
+            ),
+        ]);
+    let staged_val = serde_json::to_value(&staged).unwrap();
+    assert_eq!(staged_val["stages"][0]["stage"], 1);
+    assert_eq!(staged_val["stages"][0]["key"], "path_containment");
+    assert_eq!(staged_val["stages"][0]["status"], "allow");
+    assert_eq!(staged_val["stages"][1]["reasonCodes"][0], "caution_history");
+
+    let legacy_decision: SafetyDecision =
+        serde_json::from_str(r#"{"status":"allow","reasons":[]}"#).unwrap();
+    assert!(legacy_decision.stages.is_empty());
+
+    // ChildEntryInfo + ItemChildrenReport camelCase contract.
+    let children_val = serde_json::to_value(ItemChildrenReport {
+        total_physical_bytes: 2048,
+        total_children_count: 3,
+        truncated: true,
+        other_bytes: 512,
+        other_count: 2,
+        children: vec![ChildEntryInfo {
+            name: "deps".into(),
+            path: PathBuf::from("/tmp/target/deps"),
+            is_dir: true,
+            physical_bytes: 1536,
+            file_count: 42,
+        }],
+    })
+    .unwrap();
+    assert_eq!(children_val["totalPhysicalBytes"], 2048);
+    assert_eq!(children_val["totalChildrenCount"], 3);
+    assert_eq!(children_val["truncated"], true);
+    assert_eq!(children_val["otherBytes"], 512);
+    assert_eq!(children_val["otherCount"], 2);
+    assert_eq!(children_val["children"][0]["isDir"], true);
+    assert_eq!(children_val["children"][0]["physicalBytes"], 1536);
+    assert_eq!(children_val["children"][0]["fileCount"], 42);
+
+    // SavingsStats JSON key format matches ui/js/ipc.js (`agentData`, `projectBuilds`, `toolCaches`, `modelsDocker`).
+    let mut by_category = BTreeMap::new();
+    by_category.insert(Category::AgentData, 100);
+    by_category.insert(Category::ProjectBuilds, 200);
+    by_category.insert(Category::ToolCaches, 300);
+    by_category.insert(Category::ModelsDocker, 400);
+    let stats = SavingsStats {
+        total_freed_bytes: 1000,
+        total_runs: 4,
+        total_items_cleaned: 12,
+        by_category,
+        daily_series: vec![DailySavingsPoint {
+            date: "2026-12-05".into(),
+            freed_bytes: 1000,
+            run_count: 4,
+        }],
+    };
+    let stats_val = serde_json::to_value(&stats).unwrap();
+    assert_eq!(stats_val["totalFreedBytes"], 1000);
+    assert_eq!(stats_val["totalRuns"], 4);
+    assert_eq!(stats_val["totalItemsCleaned"], 12);
+    assert_eq!(stats_val["byCategory"]["agentData"], 100);
+    assert_eq!(stats_val["byCategory"]["projectBuilds"], 200);
+    assert_eq!(stats_val["byCategory"]["toolCaches"], 300);
+    assert_eq!(stats_val["byCategory"]["modelsDocker"], 400);
+    assert!(stats_val["byCategory"].get("agent_data").is_none());
+    assert_eq!(stats_val["dailySeries"][0]["date"], "2026-12-05");
+    assert_eq!(stats_val["dailySeries"][0]["freedBytes"], 1000);
+    assert_eq!(stats_val["dailySeries"][0]["runCount"], 4);
+
+    // PresetId + PresetSummary camelCase contract + FromStr slugs.
+    assert_eq!(
+        serde_json::to_string(&PresetId::SafeQuick).unwrap(),
+        "\"safeQuick\""
+    );
+    assert_eq!(
+        serde_json::to_string(&PresetId::AiMediaLogs).unwrap(),
+        "\"aiMediaLogs\""
+    );
+    assert_eq!(
+        serde_json::to_string(&PresetId::StaleBuilds).unwrap(),
+        "\"staleBuilds\""
+    );
+    assert_eq!(
+        serde_json::to_string(&PresetId::DeepCaches).unwrap(),
+        "\"deepCaches\""
+    );
+    assert_eq!(
+        PresetId::from_str("safe-quick").unwrap(),
+        PresetId::SafeQuick
+    );
+    assert_eq!(
+        PresetId::from_str("aiMediaLogs").unwrap(),
+        PresetId::AiMediaLogs
+    );
+    assert_eq!(
+        PresetId::from_str("stale-builds").unwrap(),
+        PresetId::StaleBuilds
+    );
+    assert_eq!(
+        PresetId::from_str("deep-caches").unwrap(),
+        PresetId::DeepCaches
+    );
+    let preset_val = serde_json::to_value(PresetSummary {
+        id: PresetId::SafeQuick,
+        item_ids: vec!["item-1".into()],
+        item_count: 1,
+        reclaimable_bytes: 4096,
+        physical_bytes: 8192,
+        shared_hardlink_bytes: 4096,
+    })
+    .unwrap();
+    assert_eq!(preset_val["id"], "safeQuick");
+    assert_eq!(preset_val["itemIds"], serde_json::json!(["item-1"]));
+    assert_eq!(preset_val["itemCount"], 1);
+    assert_eq!(preset_val["reclaimableBytes"], 4096);
+    assert_eq!(preset_val["physicalBytes"], 8192);
+    assert_eq!(preset_val["sharedHardlinkBytes"], 4096);
 
     let undo_val = serde_json::to_value(UndoReport {
         restored_count: 1,
@@ -984,4 +1144,633 @@ fn blocked_and_advisory_items_report_zero_reclaimable_while_keeping_physical_hon
         .unwrap();
     assert_eq!(agent_cat.physical_bytes, vacuum_phys);
     assert_eq!(agent_cat.reclaimable_now_bytes, 0);
+}
+
+#[test]
+fn inspect_item_children_sorts_truncates_clamps_and_handles_single_files() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("target");
+    let big_dir = root.join("deps");
+    let mid_dir = root.join("incremental");
+    let small_dir = root.join("build");
+    fs::create_dir_all(big_dir.join("nested")).unwrap();
+    fs::create_dir_all(&mid_dir).unwrap();
+    fs::create_dir_all(&small_dir).unwrap();
+
+    // Distinct sizes so descending sort order is deterministic across 4K/8K block filesystems.
+    fs::write(
+        big_dir.join("nested").join("huge.rlib"),
+        vec![0xAAu8; 256 * 1024],
+    )
+    .unwrap();
+    fs::write(big_dir.join("extra.o"), vec![0xABu8; 64 * 1024]).unwrap();
+    fs::write(mid_dir.join("state.bin"), vec![0xBBu8; 128 * 1024]).unwrap();
+    let loose_file = root.join("artifact.bin");
+    fs::write(&loose_file, vec![0xCCu8; 48 * 1024]).unwrap();
+    fs::write(small_dir.join("tiny.txt"), vec![0xDDu8; 4 * 1024]).unwrap();
+
+    // Full report (limit 12 > 4 children -> not truncated).
+    let full = inspect_item_children(&root, 12).unwrap();
+    assert!(!full.truncated);
+    assert_eq!(full.total_children_count, 4);
+    assert_eq!(full.other_count, 0);
+    assert_eq!(full.other_bytes, 0);
+    assert_eq!(full.children.len(), 4);
+    assert_eq!(full.children[0].name, "deps");
+    assert!(full.children[0].is_dir);
+    assert_eq!(full.children[0].file_count, 2);
+    assert_eq!(full.children[1].name, "incremental");
+    assert_eq!(full.children[2].name, "artifact.bin");
+    assert!(!full.children[2].is_dir);
+    assert_eq!(full.children[2].file_count, 1);
+    assert_eq!(full.children[3].name, "build");
+    for pair in full.children.windows(2) {
+        assert!(pair[0].physical_bytes >= pair[1].physical_bytes);
+    }
+
+    // Truncated report (limit 2 -> top 2 shown, remaining 2 rolled into other_bytes/other_count).
+    let top2 = inspect_item_children(&root, 2).unwrap();
+    assert!(top2.truncated);
+    assert_eq!(top2.children.len(), 2);
+    assert_eq!(top2.total_children_count, 4);
+    assert_eq!(top2.other_count, 2);
+    let shown_bytes: u64 = top2.children.iter().map(|c| c.physical_bytes).sum();
+    assert_eq!(shown_bytes + top2.other_bytes, top2.total_physical_bytes);
+    assert_eq!(top2.total_physical_bytes, full.total_physical_bytes);
+
+    // Limit 0 clamps to 1.
+    let clamped = inspect_item_children(&root, 0).unwrap();
+    assert_eq!(clamped.children.len(), 1);
+    assert!(clamped.truncated);
+    assert_eq!(clamped.other_count, 3);
+
+    // Single-file inspection returns 1 child with exact physical size.
+    let single = inspect_item_children(&loose_file, 10).unwrap();
+    assert!(!single.truncated);
+    assert_eq!(single.total_children_count, 1);
+    assert_eq!(single.children.len(), 1);
+    assert_eq!(single.children[0].name, "artifact.bin");
+    assert!(!single.children[0].is_dir);
+    assert_eq!(
+        single.children[0].physical_bytes,
+        single.total_physical_bytes
+    );
+    assert!(single.total_physical_bytes >= 48 * 1024);
+
+    // Bounded depth & entry caps set `truncated == true` deterministically without hanging.
+    let deep = root.join("deep");
+    let leaf = deep.join("l1").join("l2").join("l3").join("l4");
+    fs::create_dir_all(&leaf).unwrap();
+    fs::write(leaf.join("buried.bin"), vec![0xEEu8; 16 * 1024]).unwrap();
+
+    let depth_capped = inspect_item_children_with_limits(
+        &root,
+        50,
+        InspectLimits {
+            max_depth: 2,
+            max_entries: 25_000,
+            timeout: Duration::from_secs(2),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        depth_capped.truncated,
+        "depth-bounded inspection must report truncated=true when deeper entries exist"
+    );
+
+    let entry_capped = inspect_item_children_with_limits(
+        &root,
+        50,
+        InspectLimits {
+            max_depth: 6,
+            max_entries: 2,
+            timeout: Duration::from_secs(2),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        entry_capped.truncated,
+        "entry-capped inspection must report truncated=true"
+    );
+}
+
+#[test]
+fn inspect_item_children_enforces_symlinks_cloud_placeholders_and_forbidden_roots() {
+    let dir = TempDir::new().unwrap();
+    let inspect_dir = dir.path().join("cache");
+    let outside_dir = dir.path().join("outside_secret");
+    fs::create_dir_all(&inspect_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // Forbidden OS root & virtual URI must be rejected.
+    #[cfg(unix)]
+    assert!(matches!(
+        inspect_item_children(Path::new("/"), 10),
+        Err(CoreError::InvalidPath { .. })
+    ));
+    #[cfg(windows)]
+    assert!(matches!(
+        inspect_item_children(Path::new("C:\\"), 10),
+        Err(CoreError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        inspect_item_children(Path::new("docker://buildx-cache"), 10),
+        Err(CoreError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        inspect_item_children(Path::new(""), 10),
+        Err(CoreError::InvalidPath { .. })
+    ));
+
+    // Forbidden mount guard must reject paths beneath virtual/network mounts.
+    let guard = MountGuard::from_mountinfo(
+        "52 41 0:48 / /mnt/nas rw,relatime - nfs4 10.0.0.5:/export rw\n",
+    );
+    assert!(matches!(
+        inspect_item_children_with_limits(
+            Path::new("/mnt/nas/cache"),
+            10,
+            InspectLimits::default(),
+            Some(&guard),
+        ),
+        Err(CoreError::InvalidPath { .. })
+    ));
+
+    // Cloud placeholder reports 0 physical bytes without hydrating.
+    let regular = inspect_dir.join("real.bin");
+    let placeholder = inspect_dir.join(".evicted_video.webp.icloud");
+    fs::write(&regular, vec![0x11u8; 32 * 1024]).unwrap();
+    fs::write(&placeholder, vec![0x22u8; 64 * 1024]).unwrap();
+    fs::write(
+        outside_dir.join("huge_secret.bin"),
+        vec![0x33u8; 512 * 1024],
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_dir, inspect_dir.join("escape_dir")).unwrap();
+        symlink(
+            outside_dir.join("huge_secret.bin"),
+            inspect_dir.join("escape_file"),
+        )
+        .unwrap();
+
+        let top_symlink = dir.path().join("top_link");
+        symlink(&inspect_dir, &top_symlink).unwrap();
+        assert!(matches!(
+            inspect_item_children(&top_symlink, 10),
+            Err(CoreError::InvalidPath { .. })
+        ));
+    }
+
+    let report = inspect_item_children(&inspect_dir, 20).unwrap();
+    let real_entry = report
+        .children
+        .iter()
+        .find(|c| c.name == "real.bin")
+        .expect("missing regular file");
+    assert!(real_entry.physical_bytes >= 32 * 1024);
+
+    let icloud_entry = report
+        .children
+        .iter()
+        .find(|c| c.name == ".evicted_video.webp.icloud")
+        .expect("missing icloud entry");
+    assert_eq!(
+        icloud_entry.physical_bytes, 0,
+        "cloud placeholder must report 0 physical bytes"
+    );
+
+    assert!(
+        !report
+            .children
+            .iter()
+            .any(|c| c.name == "escape_dir" || c.name == "escape_file"),
+        "symlink children must never be traversed or reported"
+    );
+    assert_eq!(report.total_physical_bytes, real_entry.physical_bytes);
+}
+
+#[test]
+fn evaluate_presets_matches_ui_semantics_and_excludes_blocked_or_advisory() {
+    let make_item = |id: &str,
+                     category: Category,
+                     risk_tier: RiskTier,
+                     strategy: CleanStrategy,
+                     safety: SafetyDecision,
+                     reclaimable: u64,
+                     physical: u64,
+                     shared: u64| ScanItem {
+        id: id.into(),
+        rule_id: format!("rule.{id}"),
+        name: id.into(),
+        category,
+        risk_tier,
+        path: PathBuf::from(format!("/tmp/{id}")),
+        display_path: format!("~/{id}"),
+        project_root: None,
+        tags: Vec::new(),
+        active_process_names: Vec::new(),
+        size: SizeBreakdown {
+            physical_bytes: physical,
+            logical_bytes: physical,
+            reclaimable_now_bytes: reclaimable,
+            shared_hardlink_bytes: shared,
+            cow_estimated: false,
+            file_count: 10,
+        },
+        last_modified_ms: 1_700_000_000_000,
+        strategy,
+        safety,
+        selected_by_default: false,
+    };
+
+    let report = ScanReport {
+        scan_id: "scan-presets".into(),
+        started_at: "2026-12-05T00:00:00Z".into(),
+        completed_at: "2026-12-05T00:00:01Z".into(),
+        duration_ms: 100,
+        totals: SizeBreakdown::default(),
+        categories: Vec::new(),
+        items: vec![
+            // T1 Allow AgentData -> SafeQuick + AiMediaLogs
+            make_item(
+                "ag-rec",
+                Category::AgentData,
+                RiskTier::SafeRebuildable,
+                CleanStrategy::Trash,
+                SafetyDecision::allow(),
+                400,
+                400,
+                0,
+            ),
+            // T2 Warn AgentData -> AiMediaLogs ONLY (not SafeQuick!)
+            make_item(
+                "ag-hist",
+                Category::AgentData,
+                RiskTier::CautionHistory,
+                CleanStrategy::Trash,
+                SafetyDecision::warn(vec![SafetyReason::new("caution_history", "history")]),
+                200,
+                200,
+                0,
+            ),
+            // VacuumOffline AgentData -> excluded from ALL presets
+            make_item(
+                "ag-vscdb",
+                Category::AgentData,
+                RiskTier::HighRiskExternal,
+                CleanStrategy::VacuumOffline {
+                    guidance_key: "cursor_state_vscdb_vacuum".into(),
+                },
+                SafetyDecision::warn(vec![SafetyReason::new("active_sqlite_wal", "wal")]),
+                0,
+                900,
+                0,
+            ),
+            // Blocked AgentData -> excluded from ALL presets
+            make_item(
+                "ag-live",
+                Category::AgentData,
+                RiskTier::SafeRebuildable,
+                CleanStrategy::Trash,
+                SafetyDecision::block(vec![SafetyReason::new("live_agent_session", "live")]),
+                0,
+                500,
+                0,
+            ),
+            // T1 Allow ProjectBuilds with hardlinks -> SafeQuick + StaleBuilds
+            make_item(
+                "build-nm",
+                Category::ProjectBuilds,
+                RiskTier::SafeRebuildable,
+                CleanStrategy::Trash,
+                SafetyDecision::allow(),
+                300,
+                500,
+                200,
+            ),
+            // T2 Warn ProjectBuilds -> StaleBuilds ONLY
+            make_item(
+                "build-wt",
+                Category::ProjectBuilds,
+                RiskTier::CautionHistory,
+                CleanStrategy::DelegateCli {
+                    program: "git".into(),
+                    args: vec!["worktree".into(), "remove".into(), "/tmp/wt".into()],
+                    preview_cmd: "git worktree remove /tmp/wt".into(),
+                },
+                SafetyDecision::warn(vec![SafetyReason::new("worktree_clean_pushed", "clean")]),
+                150,
+                150,
+                0,
+            ),
+            // T1 Allow ToolCaches -> SafeQuick ONLY
+            make_item(
+                "cache-pw",
+                Category::ToolCaches,
+                RiskTier::SafeRebuildable,
+                CleanStrategy::Trash,
+                SafetyDecision::allow(),
+                600,
+                600,
+                0,
+            ),
+            // T1 Warn ToolCaches -> excluded from SafeQuick (requires Allow)
+            make_item(
+                "cache-warn",
+                Category::ToolCaches,
+                RiskTier::SafeRebuildable,
+                CleanStrategy::Trash,
+                SafetyDecision::warn(vec![SafetyReason::new("recent", "warn")]),
+                100,
+                100,
+                0,
+            ),
+            // T1 Allow ModelsDocker (BuildKit) -> SafeQuick + DeepCaches
+            make_item(
+                "docker-buildx",
+                Category::ModelsDocker,
+                RiskTier::SafeRebuildable,
+                CleanStrategy::DelegateCli {
+                    program: "docker".into(),
+                    args: vec!["builder".into(), "prune".into(), "-f".into()],
+                    preview_cmd: "docker builder prune -f".into(),
+                },
+                SafetyDecision::allow(),
+                700,
+                700,
+                0,
+            ),
+            // T3 Warn ModelsDocker (Ollama) -> DeepCaches ONLY
+            make_item(
+                "ollama-model",
+                Category::ModelsDocker,
+                RiskTier::HighRiskExternal,
+                CleanStrategy::DelegateCli {
+                    program: "ollama".into(),
+                    args: vec!["rm".into(), "qwen".into()],
+                    preview_cmd: "ollama rm qwen".into(),
+                },
+                SafetyDecision::warn(vec![SafetyReason::new("large_llm_weight", "large")]),
+                1200,
+                1200,
+                0,
+            ),
+            // AdvisoryOnly ModelsDocker (Docker.raw) -> excluded from ALL presets
+            make_item(
+                "docker-raw",
+                Category::ModelsDocker,
+                RiskTier::HighRiskExternal,
+                CleanStrategy::AdvisoryOnly {
+                    guidance_key: "docker_raw_macos".into(),
+                },
+                SafetyDecision::warn(vec![SafetyReason::new("sparse_vm_disk", "sparse")]),
+                0,
+                5000,
+                0,
+            ),
+        ],
+        skipped_permissions: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    let all = evaluate_presets(&report);
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[0].id, PresetId::SafeQuick);
+    assert_eq!(all[1].id, PresetId::AiMediaLogs);
+    assert_eq!(all[2].id, PresetId::StaleBuilds);
+    assert_eq!(all[3].id, PresetId::DeepCaches);
+
+    let safe_quick = preset_by_id(&report, PresetId::SafeQuick);
+    assert_eq!(safe_quick, all[0]);
+    assert_eq!(
+        safe_quick.item_ids,
+        vec!["ag-rec", "build-nm", "cache-pw", "docker-buildx"]
+    );
+    assert_eq!(safe_quick.item_count, 4);
+    assert_eq!(safe_quick.reclaimable_bytes, 400 + 300 + 600 + 700);
+    assert_eq!(safe_quick.physical_bytes, 400 + 500 + 600 + 700);
+    assert_eq!(safe_quick.shared_hardlink_bytes, 200);
+
+    let ai = preset_by_id(&report, PresetId::AiMediaLogs);
+    assert_eq!(ai.item_ids, vec!["ag-rec", "ag-hist"]);
+    assert_eq!(ai.reclaimable_bytes, 600);
+
+    let builds = preset_by_id(&report, PresetId::StaleBuilds);
+    assert_eq!(builds.item_ids, vec!["build-nm", "build-wt"]);
+    assert_eq!(builds.reclaimable_bytes, 450);
+    assert_eq!(builds.shared_hardlink_bytes, 200);
+
+    let deep = preset_by_id(&report, PresetId::DeepCaches);
+    assert_eq!(deep.item_ids, vec!["docker-buildx", "ollama-model"]);
+    assert_eq!(deep.reclaimable_bytes, 1900);
+}
+
+#[test]
+fn streaming_scan_emits_monotonic_progress_mid_walk_and_preserves_inodes_after_pruning() {
+    let dir = TempDir::new().unwrap();
+    let provider = StaticPathProvider::from_root(dir.path());
+
+    // Create a large flat directory (> 600 files) so `measure_path`'s 512-entry throttled
+    // progress callback triggers during traversal.
+    let many_dir = provider.cache.join("many-files");
+    fs::create_dir_all(&many_dir).unwrap();
+    for i in 0..600u32 {
+        fs::write(many_dir.join(format!("f_{i:04}.txt")), b"abcd").unwrap();
+    }
+
+    // Verify `measure_path` invokes `progress_callback` directly.
+    let cb_hits = AtomicU64::new(0);
+    let cb = |entries: u64, _path: &Path| {
+        if entries > 0 {
+            cb_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let direct_tracker = InodeTracker::new();
+    let direct_opts = MeasureOptions {
+        progress_callback: Some(&cb),
+        ..MeasureOptions::default()
+    };
+    let direct_m = measure_path(&many_dir, &direct_tracker, &direct_opts).unwrap();
+    assert_eq!(direct_m.size.file_count, 600);
+    assert!(
+        cb_hits.load(Ordering::Relaxed) >= 1,
+        "expected throttled progress_callback to fire at least once for 600 files"
+    );
+
+    // Also add 3 hardlinked candidates (store + proj-a + proj-b) to verify `run_with_inodes`
+    // and `recompute_report_aggregates_with_inodes` after pruning.
+    let store = provider.home.join("pnpm-store");
+    let proj_a = provider
+        .home
+        .join("Projects")
+        .join("a")
+        .join("node_modules");
+    let proj_b = provider
+        .home
+        .join("Projects")
+        .join("b")
+        .join("node_modules");
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+
+    let blob = store.join("shared.bin");
+    fs::write(&blob, vec![0x77u8; 32 * 1024]).unwrap();
+    fs::hard_link(&blob, proj_a.join("shared.bin")).unwrap();
+    fs::hard_link(&blob, proj_b.join("shared.bin")).unwrap();
+    let shared_phys =
+        cleaner_core::physical_file_size(&blob, &fs::symlink_metadata(&blob).unwrap());
+
+    let candidates = vec![
+        RuleCandidate::new(
+            "cache.many",
+            "Many Files Cache",
+            Category::ToolCaches,
+            RiskTier::SafeRebuildable,
+            &many_dir,
+            CleanStrategy::Trash,
+        ),
+        RuleCandidate::new(
+            "cache.pnpm.store",
+            "pnpm store",
+            Category::ToolCaches,
+            RiskTier::SafeRebuildable,
+            &store,
+            CleanStrategy::Trash,
+        )
+        .with_hardlink_heavy(true),
+        RuleCandidate::new(
+            "build.node_modules",
+            "proj-a node_modules",
+            Category::ProjectBuilds,
+            RiskTier::SafeRebuildable,
+            &proj_a,
+            CleanStrategy::Trash,
+        )
+        .with_hardlink_heavy(true),
+        RuleCandidate::new(
+            "build.node_modules",
+            "proj-b node_modules",
+            Category::ProjectBuilds,
+            RiskTier::SafeRebuildable,
+            &proj_b,
+            CleanStrategy::Trash,
+        )
+        .with_hardlink_heavy(true),
+    ];
+
+    let cfg = AppConfig::default_for_provider(&provider);
+    let sink = CollectingSink::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let clock = FixedClock::from_ms(1_760_000_000_000);
+    let guard = MountGuard::empty();
+
+    let mut out = ScanCoordinator::run_with_inodes(
+        candidates,
+        &ScanOptions::default(),
+        &cfg,
+        &provider,
+        &AllowAllEvaluator,
+        &sink,
+        &cancel,
+        &clock,
+        &guard,
+    )
+    .unwrap();
+
+    let events = sink.events();
+    assert!(matches!(events.first(), Some(ScanEvent::Started { .. })));
+    assert!(matches!(events.last(), Some(ScanEvent::Completed { .. })));
+
+    let mut item_found_count = 0u64;
+    let mut item_found_reclaim = 0u64;
+    let mut item_found_phys = 0u64;
+    let mut progress_count = 0usize;
+    let mut prev_entries = 0u64;
+    let mut prev_items = 0u64;
+    let mut prev_reclaim = 0u64;
+    let mut prev_phys = 0u64;
+
+    for ev in &events {
+        match ev {
+            ScanEvent::ItemFound { item } => {
+                item_found_count += 1;
+                item_found_reclaim =
+                    item_found_reclaim.saturating_add(item.size.reclaimable_now_bytes);
+                item_found_phys = item_found_phys.saturating_add(item.size.physical_bytes);
+            }
+            ScanEvent::Progress {
+                scanned_entries,
+                found_items,
+                found_reclaimable_bytes,
+                found_physical_bytes,
+                ..
+            } => {
+                progress_count += 1;
+                assert!(
+                    *scanned_entries >= prev_entries,
+                    "scanned_entries regressed: {scanned_entries} < {prev_entries}"
+                );
+                assert!(
+                    *found_items >= prev_items,
+                    "found_items regressed: {found_items} < {prev_items}"
+                );
+                assert!(
+                    *found_reclaimable_bytes >= prev_reclaim,
+                    "found_reclaimable_bytes regressed: {found_reclaimable_bytes} < {prev_reclaim}"
+                );
+                assert!(
+                    *found_physical_bytes >= prev_phys,
+                    "found_physical_bytes regressed: {found_physical_bytes} < {prev_phys}"
+                );
+                prev_entries = *scanned_entries;
+                prev_items = *found_items;
+                prev_reclaim = *found_reclaimable_bytes;
+                prev_phys = *found_physical_bytes;
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(item_found_count, 4);
+    assert!(
+        progress_count >= 5,
+        "expected >= 5 progress events (4 items + mid-walk throttled progress), got {progress_count}"
+    );
+    assert_eq!(prev_items, 4);
+    assert_eq!(prev_reclaim, item_found_reclaim);
+    assert_eq!(prev_phys, item_found_phys);
+    assert!(prev_entries >= 600);
+
+    // Before pruning: store + proj-a + proj-b cover all 3/3 links -> shared == 0!
+    assert_eq!(out.report.totals.shared_hardlink_bytes, 0);
+    assert_eq!(out.item_inode_refs.len(), 3);
+
+    // Prune `cache.many` and `cache.pnpm.store`, leaving ONLY `proj-a` + `proj-b` (2 of 3 links).
+    out.report
+        .items
+        .retain(|it| it.rule_id == "build.node_modules");
+    recompute_report_aggregates_with_inodes(&mut out.report, &out.item_inode_refs);
+
+    assert_eq!(out.report.items.len(), 2);
+    assert_eq!(out.report.totals.physical_bytes, shared_phys);
+    assert_eq!(out.report.totals.reclaimable_now_bytes, 0);
+    assert_eq!(out.report.totals.shared_hardlink_bytes, shared_phys);
+
+    let builds_cat = out
+        .report
+        .categories
+        .iter()
+        .find(|c| c.category == Category::ProjectBuilds)
+        .unwrap();
+    assert_eq!(builds_cat.item_count, 2);
+    assert_eq!(builds_cat.physical_bytes, shared_phys);
+    assert_eq!(builds_cat.reclaimable_now_bytes, 0);
+    assert_eq!(builds_cat.shared_hardlink_bytes, shared_phys);
 }

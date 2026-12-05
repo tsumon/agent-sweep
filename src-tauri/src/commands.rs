@@ -2,8 +2,9 @@
 //!
 //! Every command name, camelCase parameter name, return DTO, and streaming `ScanEvent`
 //! matches `ui/js/ipc.js` 1:1. Blocking filesystem scans, dry-run planning, execution,
-//! history queries, undo restoration, OS dialogs, and System Doctor probes are offloaded
-//! to `tokio::task::spawn_blocking` so the WebView UI remains 100% responsive.
+//! children inspection, history/savings queries, undo restoration, OS dialogs, and
+//! System Doctor probes are offloaded to `tokio::task::spawn_blocking` so the WebView
+//! UI remains 100% responsive.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -12,10 +13,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cleaner_core::{
-    AppConfig, AuditEntry, CallbackSink, Category, CategorySummary, DeleteMode, DiscoveryContext,
-    DoctorReport, ExecutionItemStatus, ExecutionReport, MountGuard, PathProvider, PlanManifest,
-    RealPathProvider, ScanCoordinator, ScanEvent, ScanOptions, ScanReport, SizeBreakdown,
-    SystemClock, UndoReport,
+    AppConfig, AuditEntry, CallbackSink, DeleteMode, DiscoveryContext, DoctorReport,
+    ExecutionItemStatus, ExecutionReport, ItemChildrenReport, ItemInodeRef, MountGuard,
+    PathProvider, PlanManifest, PresetId, PresetSummary, RealPathProvider, SavingsStats,
+    ScanCoordinator, ScanEvent, ScanOptions, ScanReport, SystemClock, UndoReport, evaluate_presets,
+    inspect_item_children as core_inspect_item_children, is_symlink_or_reparse_point,
+    recompute_report_aggregates_with_inodes,
 };
 use cleaner_rules::RuleRegistry;
 use cleaner_safety::{AuditJournal, DefaultSafetyEvaluator, PlanBuilder, PlanExecutor};
@@ -25,19 +28,26 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::{NotificationExt, PermissionState};
 use tauri_plugin_opener::OpenerExt;
 
+use crate::tray::TrayStatusHandles;
+
 /// Maximum number of dry-run `PlanManifest`s retained in memory at once.
 const MAX_CACHED_PLANS: usize = 32;
 /// Default number of audit journal entries returned when `limit` is omitted.
 const DEFAULT_HISTORY_LIMIT: usize = 200;
+/// Default number of child entries returned by `inspect_item_children` when `limit` is omitted.
+const DEFAULT_INSPECT_CHILDREN_LIMIT: usize = 12;
 
-/// Shared Tauri managed state holding live config, latest scan, cached dry-run plans,
-/// active scan cancellation flag, and the append-only audit journal.
+/// Shared Tauri managed state holding live config, latest scan & cross-item inode refs,
+/// cached dry-run plans, active scan cancellation flag, dynamic tray handles, and the
+/// append-only audit journal.
 pub struct AppState {
     config_path: Option<PathBuf>,
     config: Mutex<AppConfig>,
     latest_scan: Mutex<Option<ScanReport>>,
+    latest_item_inodes: Mutex<HashMap<String, Vec<ItemInodeRef>>>,
     plans: Mutex<HashMap<String, PlanManifest>>,
     active_scan_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    tray_status: Mutex<Option<TrayStatusHandles>>,
     journal: AuditJournal,
 }
 
@@ -71,8 +81,10 @@ impl AppState {
             config_path,
             config: Mutex::new(config),
             latest_scan: Mutex::new(None),
+            latest_item_inodes: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
             active_scan_cancel: Mutex::new(None),
+            tray_status: Mutex::new(None),
             journal,
         }
     }
@@ -88,9 +100,34 @@ impl AppState {
             config_path: Some(config_path),
             config: Mutex::new(config),
             latest_scan: Mutex::new(None),
+            latest_item_inodes: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
             active_scan_cancel: Mutex::new(None),
+            tray_status: Mutex::new(None),
             journal: AuditJournal::from_path(journal_path),
+        }
+    }
+
+    /// Registers the live system tray status handles created during app startup.
+    pub fn set_tray_status_handles(&self, handles: TrayStatusHandles) {
+        if let Ok(mut guard) = self.tray_status.lock() {
+            *guard = Some(handles);
+        }
+    }
+
+    /// Returns `true` if a live system tray handle is attached.
+    pub fn has_tray_status(&self) -> bool {
+        self.tray_status
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Updates the dynamic system tray status header and hover tooltip, if initialized.
+    pub fn update_tray_status(&self, reclaimable_bytes: Option<u64>, saved_bytes: Option<u64>) {
+        let handles = self.tray_status.lock().ok().and_then(|guard| guard.clone());
+        if let Some(handles) = handles {
+            handles.update(reclaimable_bytes, saved_bytes);
         }
     }
 
@@ -174,13 +211,28 @@ impl AppState {
         }
     }
 
-    /// Stores the most recent `ScanReport`.
+    /// Stores the most recent `ScanReport` with empty per-item inode references.
     pub fn store_latest_scan(&self, report: ScanReport) -> Result<(), String> {
-        let mut guard = self
+        self.store_latest_scan_with_inodes(report, HashMap::new())
+    }
+
+    /// Atomically stores both the latest `ScanReport` and its per-item multi-link inode
+    /// references so post-cleanup pruning preserves exact cross-item hardlink reconciliation.
+    pub fn store_latest_scan_with_inodes(
+        &self,
+        report: ScanReport,
+        item_inodes: HashMap<String, Vec<ItemInodeRef>>,
+    ) -> Result<(), String> {
+        let mut scan_guard = self
             .latest_scan
             .lock()
             .map_err(|_| lock_poisoned("latest_scan"))?;
-        *guard = Some(report);
+        let mut inodes_guard = self
+            .latest_item_inodes
+            .lock()
+            .map_err(|_| lock_poisoned("latest_item_inodes"))?;
+        *scan_guard = Some(report);
+        *inodes_guard = item_inodes;
         Ok(())
     }
 
@@ -190,6 +242,53 @@ impl AppState {
             .lock()
             .map(|guard| guard.clone())
             .map_err(|_| lock_poisoned("latest_scan"))
+    }
+
+    /// Snapshots all item paths from the latest scan for containment checks without cloning
+    /// the entire `ScanReport`.
+    pub fn snapshot_latest_scan_paths(&self) -> Result<Option<Vec<PathBuf>>, String> {
+        let guard = self
+            .latest_scan
+            .lock()
+            .map_err(|_| lock_poisoned("latest_scan"))?;
+        Ok(guard
+            .as_ref()
+            .map(|report| report.items.iter().map(|i| i.path.clone()).collect()))
+    }
+
+    /// Evaluates the 4 built-in Quick Cleanup Presets against the latest `ScanReport`,
+    /// returning 4 empty canonical presets if no scan has completed yet.
+    pub fn compute_presets(&self) -> Result<Vec<PresetSummary>, String> {
+        let guard = self
+            .latest_scan
+            .lock()
+            .map_err(|_| lock_poisoned("latest_scan"))?;
+        match guard.as_ref() {
+            Some(report) => Ok(evaluate_presets(report)),
+            None => Ok(empty_preset_summaries()),
+        }
+    }
+
+    /// Validates that `raw_path` is equal to or contained inside a scanned item from
+    /// `latest_scan` and runs the read-only bounded children inspector.
+    pub fn inspect_scanned_item_children(
+        &self,
+        raw_path: &str,
+        limit: usize,
+        home_dir: Option<&Path>,
+    ) -> Result<ItemChildrenReport, String> {
+        let scanned_paths = self
+            .snapshot_latest_scan_paths()?
+            .ok_or_else(|| "No scan report available; run a scan first.".to_string())?;
+        let target = validate_inspect_target(raw_path, &scanned_paths, home_dir)?;
+        core_inspect_item_children(&target, limit).map_err(|e| e.to_string())
+    }
+
+    /// Computes cumulative lifetime savings statistics from the active and rotated audit journals.
+    pub fn compute_savings_stats(&self) -> Result<SavingsStats, String> {
+        self.journal
+            .compute_savings_stats()
+            .map_err(|e| e.to_string())
     }
 
     /// Caches a freshly built `PlanManifest` by `plan_id`, evicting the oldest if at capacity.
@@ -223,8 +322,10 @@ impl AppState {
         }
     }
 
-    /// Removes items that were successfully cleaned from the cached `latest_scan` report
-    /// so subsequent dry-run plans never target already-deleted items.
+    /// Removes items that were successfully cleaned from both `latest_scan` and
+    /// `latest_item_inodes` and recomputes report aggregates via
+    /// [`recompute_report_aggregates_with_inodes`] so exact cross-item hardlink
+    /// reconciliation is preserved.
     pub fn prune_succeeded_from_latest_scan(&self, report: &ExecutionReport) {
         let succeeded_ids: HashSet<&str> = report
             .results
@@ -244,12 +345,14 @@ impl AppState {
             return;
         }
 
-        if let Ok(mut guard) = self.latest_scan.lock()
-            && let Some(ref mut scan) = *guard
+        if let Ok(mut scan_guard) = self.latest_scan.lock()
+            && let Ok(mut inodes_guard) = self.latest_item_inodes.lock()
+            && let Some(ref mut scan) = *scan_guard
         {
             scan.items
                 .retain(|item| !succeeded_ids.contains(item.id.as_str()));
-            recompute_report_aggregates(scan);
+            inodes_guard.retain(|item_id, _| !succeeded_ids.contains(item_id.as_str()));
+            recompute_report_aggregates_with_inodes(scan, &inodes_guard);
         }
     }
 
@@ -273,12 +376,12 @@ impl AppState {
 }
 
 // ============================================================================
-// TAURI v2 IPC COMMANDS (13 Commands — 100% Parity with ui/js/ipc.js)
+// TAURI v2 IPC COMMANDS (16 Commands — 100% Parity with ui/js/ipc.js)
 // ============================================================================
 
 /// Runs a parallel read-only disk discovery & safety scan on a blocking worker thread,
-/// streaming `ScanEvent`s over `on_event` (`onEvent` in JS) and storing the resulting
-/// `ScanReport` in `AppState`.
+/// streaming `ScanEvent`s over `on_event` (`onEvent` in JS) starting before discovery,
+/// caching both `latest_scan` and per-item inode references, and refreshing the tray.
 #[tauri::command]
 pub async fn start_scan(
     options: Option<ScanOptions>,
@@ -294,6 +397,14 @@ pub async fn start_scan(
         let mut effective_config = base_config;
         if let Some(days) = opts.active_days {
             effective_config.active_days_threshold = days;
+        }
+
+        // Emit `Started` immediately before discovery so the UI Live Scan Radar responds
+        // instantaneously while project workspaces and external runtimes are probed.
+        if let Err(err) = on_event.send(ScanEvent::Started {
+            scan_id: String::new(),
+        }) {
+            tracing::debug!(error = %err, "ScanEvent channel receiver dropped before discovery");
         }
 
         let paths = RealPathProvider;
@@ -317,7 +428,7 @@ pub async fn start_scan(
             }
         });
 
-        ScanCoordinator::run(
+        ScanCoordinator::run_with_inodes(
             candidates,
             &opts,
             &effective_config,
@@ -333,12 +444,13 @@ pub async fn start_scan(
 
     state.clear_scan_cancel(&cancel);
 
-    let report = scan_result
+    let output = scan_result
         .map_err(|e| format!("Scan task aborted unexpectedly: {e}"))?
         .map_err(|e| e.to_string())?;
 
-    state.store_latest_scan(report.clone())?;
-    Ok(report)
+    state.store_latest_scan_with_inodes(output.report.clone(), output.item_inode_refs)?;
+    refresh_tray_status(&state).await;
+    Ok(output.report)
 }
 
 /// Requests cooperative cancellation of the currently active scan.
@@ -378,7 +490,8 @@ pub async fn build_plan(
 
 /// Executes a previously built and cached `PlanManifest` (`planId`, `confirmPermanent` in JS),
 /// enforcing SHA-256 verification, permanent-delete confirmation, TOCTOU checks, and full
-/// 7-stage safety re-evaluation. Sends a best-effort desktop notification on completion.
+/// 7-stage safety re-evaluation. Prunes removed items with exact inode reconciliation,
+/// refreshes dynamic tray stats, and sends a best-effort desktop notification on completion.
 #[tauri::command]
 pub async fn execute_plan(
     app: AppHandle,
@@ -410,9 +523,50 @@ pub async fn execute_plan(
 
     state.remove_cached_plan(&plan_id);
     state.prune_succeeded_from_latest_scan(&report);
+    refresh_tray_status(&state).await;
     notify_cleanup_complete(&app, &report);
 
     Ok(report)
+}
+
+/// Strictly read-only, bounded breakdown of the largest immediate children inside a scanned
+/// item (`path`, `limit` in JS). Enforces canonical containment inside `AppState.latest_scan`
+/// to prevent arbitrary filesystem probing from the WebView.
+#[tauri::command]
+pub async fn inspect_item_children(
+    path: String,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<ItemChildrenReport, String> {
+    let scanned_paths = state
+        .snapshot_latest_scan_paths()?
+        .ok_or_else(|| "No scan report available; run a scan first.".to_string())?;
+    let effective_limit = limit.unwrap_or(DEFAULT_INSPECT_CHILDREN_LIMIT);
+
+    tokio::task::spawn_blocking(move || {
+        let home = RealPathProvider.home_dir();
+        let target = validate_inspect_target(&path, &scanned_paths, home.as_deref())?;
+        core_inspect_item_children(&target, effective_limit).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Inspect children task failed: {e}"))?
+}
+
+/// Evaluates the 4 built-in Quick Cleanup Presets against the cached `latest_scan`
+/// (returning 4 empty canonical presets if no scan has completed yet).
+#[tauri::command]
+pub fn get_presets(state: State<'_, AppState>) -> Result<Vec<PresetSummary>, String> {
+    state.compute_presets()
+}
+
+/// Computes cumulative lifetime savings statistics across the active and rotated audit journals.
+#[tauri::command]
+pub async fn get_savings_stats(state: State<'_, AppState>) -> Result<SavingsStats, String> {
+    let journal = state.journal();
+    tokio::task::spawn_blocking(move || journal.compute_savings_stats())
+        .await
+        .map_err(|e| format!("Savings stats task failed: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 /// Returns the active `AppConfig`.
@@ -504,10 +658,15 @@ pub async fn undo_run(run_id: String, state: State<'_, AppState>) -> Result<Undo
         return Err("Run ID cannot be empty.".to_string());
     }
     let journal = state.journal();
-    tokio::task::spawn_blocking(move || journal.undo_run(&trimmed))
+    let report = tokio::task::spawn_blocking(move || journal.undo_run(&trimmed))
         .await
         .map_err(|e| format!("Undo task failed: {e}"))?
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    if report.restored_count > 0 {
+        refresh_tray_status(&state).await;
+    }
+    Ok(report)
 }
 
 /// Runs cross-platform System Doctor diagnostics (OS/arch, macOS FDA probe, external CLI
@@ -563,6 +722,93 @@ fn lock_poisoned(name: &str) -> String {
     format!("Internal state lock '{name}' was poisoned.")
 }
 
+fn empty_preset_summaries() -> Vec<PresetSummary> {
+    PresetId::all()
+        .into_iter()
+        .map(|id| PresetSummary {
+            id,
+            item_ids: Vec::new(),
+            item_count: 0,
+            reclaimable_bytes: 0,
+            physical_bytes: 0,
+            shared_hardlink_bytes: 0,
+        })
+        .collect()
+}
+
+fn validate_inspect_target(
+    raw_path: &str,
+    scanned_paths: &[PathBuf],
+    home_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Path cannot be empty.".to_string());
+    }
+    if trimmed.contains("://") {
+        return Err(format!(
+            "Virtual resource '{trimmed}' cannot be inspected on the filesystem."
+        ));
+    }
+
+    let expanded = expand_tilde_with_home(trimmed, home_dir);
+    let meta = fs::symlink_metadata(&expanded)
+        .map_err(|e| format!("Path '{}' cannot be accessed: {e}", expanded.display()))?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(format!(
+            "Refusing to inspect symlink or reparse point '{}'.",
+            expanded.display()
+        ));
+    }
+
+    let canonical_target = dunce::canonicalize(&expanded)
+        .map_err(|e| format!("Failed to resolve path '{}': {e}", expanded.display()))?;
+
+    let is_contained = scanned_paths.iter().any(|scanned| {
+        if scanned.to_string_lossy().contains("://") {
+            return false;
+        }
+        let Ok(scanned_canon) = dunce::canonicalize(scanned) else {
+            return false;
+        };
+        canonical_target == scanned_canon || canonical_target.starts_with(&scanned_canon)
+    });
+
+    if !is_contained {
+        return Err(format!(
+            "Refusing to inspect '{}': path is outside the latest scan results.",
+            canonical_target.display()
+        ));
+    }
+
+    Ok(canonical_target)
+}
+
+async fn refresh_tray_status(state: &AppState) {
+    if !state.has_tray_status() {
+        return;
+    }
+
+    let reclaimable = state
+        .snapshot_latest_scan()
+        .ok()
+        .flatten()
+        .map(|report| report.totals.reclaimable_now_bytes);
+
+    let journal = state.journal();
+    let saved = tokio::task::spawn_blocking(move || {
+        journal
+            .compute_savings_stats()
+            .ok()
+            .map(|stats| stats.total_freed_bytes)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    state.update_tray_status(reclaimable, saved);
+}
+
 fn expand_tilde_with_home(raw: &str, home: Option<&Path>) -> PathBuf {
     if let Some(home_dir) = home {
         if raw == "~" {
@@ -586,47 +832,6 @@ fn resolve_reveal_target(path: &Path) -> Result<PathBuf, String> {
         return Ok(parent.to_path_buf());
     }
     Err(format!("Path does not exist: '{}'", path.display()))
-}
-
-fn recompute_report_aggregates(report: &mut ScanReport) {
-    let mut totals = SizeBreakdown::default();
-    let mut cat_map: HashMap<Category, CategorySummary> = Category::all()
-        .into_iter()
-        .map(|category| {
-            (
-                category,
-                CategorySummary {
-                    category,
-                    item_count: 0,
-                    physical_bytes: 0,
-                    reclaimable_now_bytes: 0,
-                    shared_hardlink_bytes: 0,
-                },
-            )
-        })
-        .collect();
-
-    for item in &report.items {
-        totals.add_plain(&item.size);
-        if let Some(summary) = cat_map.get_mut(&item.category) {
-            summary.item_count += 1;
-            summary.physical_bytes = summary
-                .physical_bytes
-                .saturating_add(item.size.physical_bytes);
-            summary.reclaimable_now_bytes = summary
-                .reclaimable_now_bytes
-                .saturating_add(item.size.reclaimable_now_bytes);
-            summary.shared_hardlink_bytes = summary
-                .shared_hardlink_bytes
-                .saturating_add(item.size.shared_hardlink_bytes);
-        }
-    }
-
-    report.totals = totals;
-    report.categories = Category::all()
-        .into_iter()
-        .filter_map(|c| cat_map.remove(&c))
-        .collect();
 }
 
 fn notify_cleanup_complete(app: &AppHandle, report: &ExecutionReport) {
@@ -694,8 +899,9 @@ mod tests {
     use std::sync::Arc;
 
     use cleaner_core::{
-        AllowAllEvaluator, CleanStrategy, FixedClock, MountGuard, NoopSink, RiskTier,
-        RuleCandidate, SafetyDecision, ScanItem, StaticPathProvider,
+        AllowAllEvaluator, Category, CleanStrategy, ExecutionItemResult, FixedClock, MountGuard,
+        NoopSink, RiskTier, RuleCandidate, SafetyDecision, SafetyReason, ScanItem, SizeBreakdown,
+        StaticPathProvider,
     };
     use cleaner_safety::{MockProcessInspector, PlanBuilder, PlanExecutor};
     #[allow(deprecated)]
@@ -703,6 +909,12 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::tray::{
+        DEFAULT_STATUS_TEXT, DEFAULT_TOOLTIP, format_tray_status_text, format_tray_tooltip,
+    };
+    use crate::window_state::{
+        MonitorBounds, WindowState, load_window_state, save_window_state, validate_window_state,
+    };
 
     fn sample_state_with_tmp() -> (TempDir, AppState, StaticPathProvider) {
         let tmp = TempDir::new().unwrap();
@@ -717,6 +929,50 @@ mod tests {
         let journal_path = tmp.path().join("journal.jsonl");
         let state = AppState::for_isolated(cfg_path, journal_path, cfg);
         (tmp, state, provider)
+    }
+
+    fn make_scan_item(
+        id: &str,
+        category: Category,
+        risk_tier: RiskTier,
+        path: PathBuf,
+        physical_bytes: u64,
+        strategy: CleanStrategy,
+        safety: SafetyDecision,
+    ) -> ScanItem {
+        let reclaimable_now_bytes = if safety.status == cleaner_core::SafetyStatus::Block
+            || matches!(
+                strategy,
+                CleanStrategy::AdvisoryOnly { .. } | CleanStrategy::VacuumOffline { .. }
+            ) {
+            0
+        } else {
+            physical_bytes
+        };
+        ScanItem {
+            id: id.to_string(),
+            rule_id: format!("test.{id}"),
+            name: id.to_string(),
+            category,
+            risk_tier,
+            display_path: path.display().to_string(),
+            path,
+            project_root: None,
+            tags: Vec::new(),
+            active_process_names: Vec::new(),
+            size: SizeBreakdown {
+                physical_bytes,
+                logical_bytes: physical_bytes,
+                reclaimable_now_bytes,
+                shared_hardlink_bytes: 0,
+                cow_estimated: false,
+                file_count: 1,
+            },
+            last_modified_ms: 0,
+            strategy,
+            safety,
+            selected_by_default: true,
+        }
     }
 
     #[test]
@@ -804,7 +1060,7 @@ mod tests {
         .with_project_root(&proj)
         .with_scan_root(provider.home.join("Projects"));
 
-        let scan_report = ScanCoordinator::run(
+        let output = ScanCoordinator::run_with_inodes(
             vec![candidate],
             &ScanOptions::default(),
             &cfg,
@@ -816,9 +1072,11 @@ mod tests {
             &MountGuard::empty(),
         )
         .unwrap();
-        assert_eq!(scan_report.items.len(), 1);
-        let item_id = scan_report.items[0].id.clone();
-        state.store_latest_scan(scan_report).unwrap();
+        assert_eq!(output.report.items.len(), 1);
+        let item_id = output.report.items[0].id.clone();
+        state
+            .store_latest_scan_with_inodes(output.report, output.item_inode_refs)
+            .unwrap();
 
         // Build permanent plan and verify fail-closed when confirm_permanent = false
         let safety_eval = Arc::new(DefaultSafetyEvaluator::with_dependencies(
@@ -906,52 +1164,581 @@ mod tests {
     }
 
     #[test]
-    fn recompute_aggregates_preserves_all_four_categories() {
+    fn prune_succeeded_preserves_cross_item_hardlink_reconciliation() {
+        let (_tmp, state, provider) = sample_state_with_tmp();
+        let shared_ref = ItemInodeRef {
+            inode: (1, 9001),
+            phys_bytes: 4096,
+            total_nlink: 2,
+            links_in_item: 1,
+        };
+
+        let item_a = ScanItem {
+            id: "item-a".to_string(),
+            rule_id: "cache.pnpm_store".to_string(),
+            name: "pnpm store".to_string(),
+            category: Category::ToolCaches,
+            risk_tier: RiskTier::SafeRebuildable,
+            path: provider.home.join("Projects/a"),
+            display_path: "~/Projects/a".to_string(),
+            project_root: None,
+            tags: Vec::new(),
+            active_process_names: Vec::new(),
+            size: SizeBreakdown {
+                physical_bytes: 6096,
+                logical_bytes: 6096,
+                reclaimable_now_bytes: 2000,
+                shared_hardlink_bytes: 4096,
+                cow_estimated: false,
+                file_count: 2,
+            },
+            last_modified_ms: 0,
+            strategy: CleanStrategy::Trash,
+            safety: SafetyDecision::allow(),
+            selected_by_default: true,
+        };
+
+        let item_b = ScanItem {
+            id: "item-b".to_string(),
+            rule_id: "project.node_modules".to_string(),
+            name: "node_modules".to_string(),
+            category: Category::ProjectBuilds,
+            risk_tier: RiskTier::SafeRebuildable,
+            path: provider.home.join("Projects/b"),
+            display_path: "~/Projects/b".to_string(),
+            project_root: None,
+            tags: Vec::new(),
+            active_process_names: Vec::new(),
+            size: SizeBreakdown {
+                physical_bytes: 5096,
+                logical_bytes: 5096,
+                reclaimable_now_bytes: 1000,
+                shared_hardlink_bytes: 4096,
+                cow_estimated: false,
+                file_count: 2,
+            },
+            last_modified_ms: 0,
+            strategy: CleanStrategy::Trash,
+            safety: SafetyDecision::allow(),
+            selected_by_default: true,
+        };
+
         let mut report = ScanReport {
-            scan_id: "s1".to_string(),
+            scan_id: "s-inodes".to_string(),
             started_at: "2026-01-01T00:00:00Z".to_string(),
             completed_at: "2026-01-01T00:00:01Z".to_string(),
             duration_ms: 1000,
             totals: SizeBreakdown::default(),
             categories: Vec::new(),
-            items: vec![ScanItem {
-                id: "i1".to_string(),
-                rule_id: "cache.npm_npx".to_string(),
-                name: "npx".to_string(),
-                category: Category::ToolCaches,
-                risk_tier: RiskTier::SafeRebuildable,
-                path: PathBuf::from("/tmp/npx"),
-                display_path: "/tmp/npx".to_string(),
-                project_root: None,
-                tags: vec!["mcp".to_string()],
-                active_process_names: Vec::new(),
-                size: SizeBreakdown {
-                    physical_bytes: 1000,
-                    logical_bytes: 1000,
-                    reclaimable_now_bytes: 800,
-                    shared_hardlink_bytes: 200,
-                    cow_estimated: false,
-                    file_count: 10,
-                },
-                last_modified_ms: 0,
-                strategy: CleanStrategy::Trash,
-                safety: SafetyDecision::allow(),
-                selected_by_default: true,
-            }],
+            items: vec![item_a, item_b],
             skipped_permissions: Vec::new(),
             warnings: Vec::new(),
         };
 
-        recompute_report_aggregates(&mut report);
+        let mut inodes = HashMap::new();
+        inodes.insert("item-a".to_string(), vec![shared_ref]);
+        inodes.insert("item-b".to_string(), vec![shared_ref]);
+        recompute_report_aggregates_with_inodes(&mut report, &inodes);
+
+        // Selecting both items releases all 2 links to inode 9001: 2000 + 1000 + 4096 = 7096.
+        assert_eq!(report.totals.reclaimable_now_bytes, 7096);
+        assert_eq!(report.totals.shared_hardlink_bytes, 0);
         assert_eq!(report.categories.len(), 4);
-        assert_eq!(report.totals.physical_bytes, 1000);
-        assert_eq!(report.totals.reclaimable_now_bytes, 800);
-        let tc = report
-            .categories
-            .iter()
-            .find(|c| c.category == Category::ToolCaches)
+
+        state.store_latest_scan_with_inodes(report, inodes).unwrap();
+
+        // Prune item-a after cleanup; item-b still has nlink=2 with only 1 ref left in scan.
+        let exec = ExecutionReport {
+            run_id: "run-1".to_string(),
+            plan_id: "plan-1".to_string(),
+            completed_at: "2026-01-01T00:00:02Z".to_string(),
+            freed_bytes: 2000,
+            succeeded_count: 1,
+            skipped_count: 0,
+            failed_count: 0,
+            results: vec![ExecutionItemResult {
+                item_id: "item-a".to_string(),
+                path: provider.home.join("Projects/a").display().to_string(),
+                status: ExecutionItemStatus::Trashed,
+                freed_bytes: 2000,
+                error: None,
+                cli_output: None,
+            }],
+        };
+        state.prune_succeeded_from_latest_scan(&exec);
+
+        let after = state.snapshot_latest_scan().unwrap().unwrap();
+        assert_eq!(after.items.len(), 1);
+        assert_eq!(after.items[0].id, "item-b");
+        assert_eq!(after.categories.len(), 4);
+        assert_eq!(after.totals.reclaimable_now_bytes, 1000);
+        assert_eq!(after.totals.shared_hardlink_bytes, 4096);
+
+        let remaining_inodes = state.latest_item_inodes.lock().unwrap();
+        assert!(!remaining_inodes.contains_key("item-a"));
+        assert!(remaining_inodes.contains_key("item-b"));
+    }
+
+    #[test]
+    fn inspect_item_children_enforces_scanned_containment() {
+        let (_tmp, state, provider) = sample_state_with_tmp();
+        let scanned_dir = provider.home.join("Projects").join("app").join("target");
+        let nested_dir = scanned_dir.join("debug");
+        let sibling_prefix_dir = provider
+            .home
+            .join("Projects")
+            .join("app")
+            .join("target_other");
+        let unscanned_dir = provider.home.join("Projects").join("secret");
+
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::create_dir_all(&sibling_prefix_dir).unwrap();
+        fs::create_dir_all(&unscanned_dir).unwrap();
+        fs::write(nested_dir.join("big.bin"), vec![b'a'; 16_384]).unwrap();
+        fs::write(scanned_dir.join("small.txt"), b"hello").unwrap();
+        fs::write(unscanned_dir.join("private.txt"), b"secret").unwrap();
+
+        // Must fail closed before any scan has run.
+        let before_scan = state.inspect_scanned_item_children(
+            &scanned_dir.to_string_lossy(),
+            12,
+            Some(&provider.home),
+        );
+        assert!(before_scan.is_err());
+
+        let report = ScanReport {
+            scan_id: "s-inspect".to_string(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            completed_at: "2026-01-01T00:00:01Z".to_string(),
+            duration_ms: 10,
+            totals: SizeBreakdown::default(),
+            categories: Vec::new(),
+            items: vec![make_scan_item(
+                "i-target",
+                Category::ProjectBuilds,
+                RiskTier::SafeRebuildable,
+                scanned_dir.clone(),
+                16_389,
+                CleanStrategy::Trash,
+                SafetyDecision::allow(),
+            )],
+            skipped_permissions: Vec::new(),
+            warnings: Vec::new(),
+        };
+        state.store_latest_scan(report).unwrap();
+
+        // Allowed: exact scanned item path.
+        let inspected = state
+            .inspect_scanned_item_children(&scanned_dir.to_string_lossy(), 12, Some(&provider.home))
             .unwrap();
-        assert_eq!(tc.item_count, 1);
-        assert_eq!(tc.shared_hardlink_bytes, 200);
+        assert_eq!(inspected.total_children_count, 2);
+        assert_eq!(inspected.children[0].name, "debug");
+        assert!(inspected.children[0].is_dir);
+
+        // Allowed: real subdirectory contained inside scanned item.
+        let nested = state
+            .inspect_scanned_item_children(&nested_dir.to_string_lossy(), 12, Some(&provider.home))
+            .unwrap();
+        assert_eq!(nested.total_children_count, 1);
+        assert_eq!(nested.children[0].name, "big.bin");
+
+        // Rejected: unscanned path, sibling with matching prefix, parent dir, empty, virtual URI.
+        assert!(
+            state
+                .inspect_scanned_item_children(
+                    &unscanned_dir.to_string_lossy(),
+                    12,
+                    Some(&provider.home)
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .inspect_scanned_item_children(
+                    &sibling_prefix_dir.to_string_lossy(),
+                    12,
+                    Some(&provider.home)
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .inspect_scanned_item_children(
+                    &scanned_dir.parent().unwrap().to_string_lossy(),
+                    12,
+                    Some(&provider.home)
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .inspect_scanned_item_children("docker://buildx-cache", 12, Some(&provider.home))
+                .is_err()
+        );
+        assert!(
+            state
+                .inspect_scanned_item_children("   ", 12, Some(&provider.home))
+                .is_err()
+        );
+
+        // Rejected: symlink inside scanned_dir pointing outside.
+        #[cfg(unix)]
+        {
+            let escape_link = scanned_dir.join("escape");
+            std::os::unix::fs::symlink(&unscanned_dir, &escape_link).unwrap();
+            assert!(
+                state
+                    .inspect_scanned_item_children(
+                        &escape_link.to_string_lossy(),
+                        12,
+                        Some(&provider.home)
+                    )
+                    .is_err()
+            );
+            assert!(
+                state
+                    .inspect_scanned_item_children(
+                        &escape_link.join("private.txt").to_string_lossy(),
+                        12,
+                        Some(&provider.home)
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn get_presets_handles_empty_and_populated_scans() {
+        let (_tmp, state, provider) = sample_state_with_tmp();
+
+        // No scan yet -> 4 canonical empty presets.
+        let empty = state.compute_presets().unwrap();
+        assert_eq!(empty.len(), 4);
+        assert_eq!(empty[0].id, PresetId::SafeQuick);
+        assert_eq!(empty[1].id, PresetId::AiMediaLogs);
+        assert_eq!(empty[2].id, PresetId::StaleBuilds);
+        assert_eq!(empty[3].id, PresetId::DeepCaches);
+        assert!(
+            empty
+                .iter()
+                .all(|p| p.item_count == 0 && p.reclaimable_bytes == 0)
+        );
+
+        let mut blocked = SafetyDecision::allow();
+        blocked.push_block(SafetyReason::new("active_project", "Recently active"));
+        let mut warned = SafetyDecision::allow();
+        warned.push_warn(SafetyReason::new("large_model", "Large local model"));
+
+        let report = ScanReport {
+            scan_id: "s-presets".to_string(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            completed_at: "2026-01-01T00:00:01Z".to_string(),
+            duration_ms: 5,
+            totals: SizeBreakdown::default(),
+            categories: Vec::new(),
+            items: vec![
+                make_scan_item(
+                    "ag-t1",
+                    Category::AgentData,
+                    RiskTier::SafeRebuildable,
+                    provider.home.join("ag-t1"),
+                    1000,
+                    CleanStrategy::Trash,
+                    SafetyDecision::allow(),
+                ),
+                make_scan_item(
+                    "build-t1",
+                    Category::ProjectBuilds,
+                    RiskTier::SafeRebuildable,
+                    provider.home.join("build-t1"),
+                    2000,
+                    CleanStrategy::Trash,
+                    SafetyDecision::allow(),
+                ),
+                make_scan_item(
+                    "build-blocked",
+                    Category::ProjectBuilds,
+                    RiskTier::SafeRebuildable,
+                    provider.home.join("build-blocked"),
+                    5000,
+                    CleanStrategy::Trash,
+                    blocked,
+                ),
+                make_scan_item(
+                    "model-t3",
+                    Category::ModelsDocker,
+                    RiskTier::HighRiskExternal,
+                    provider.home.join("model-t3"),
+                    8000,
+                    CleanStrategy::Trash,
+                    warned,
+                ),
+                make_scan_item(
+                    "docker-advisory",
+                    Category::ModelsDocker,
+                    RiskTier::HighRiskExternal,
+                    provider.home.join("Docker.raw"),
+                    9000,
+                    CleanStrategy::AdvisoryOnly {
+                        guidance_key: "docker_raw_macos".to_string(),
+                    },
+                    SafetyDecision::allow(),
+                ),
+            ],
+            skipped_permissions: Vec::new(),
+            warnings: Vec::new(),
+        };
+        state.store_latest_scan(report).unwrap();
+
+        let presets = state.compute_presets().unwrap();
+        assert_eq!(presets.len(), 4);
+
+        let safe_quick = presets
+            .iter()
+            .find(|p| p.id == PresetId::SafeQuick)
+            .unwrap();
+        assert_eq!(safe_quick.item_count, 2);
+        assert_eq!(safe_quick.reclaimable_bytes, 3000);
+
+        let ai = presets
+            .iter()
+            .find(|p| p.id == PresetId::AiMediaLogs)
+            .unwrap();
+        assert_eq!(ai.item_ids, vec!["ag-t1".to_string()]);
+        assert_eq!(ai.reclaimable_bytes, 1000);
+
+        let builds = presets
+            .iter()
+            .find(|p| p.id == PresetId::StaleBuilds)
+            .unwrap();
+        assert_eq!(builds.item_ids, vec!["build-t1".to_string()]);
+        assert_eq!(builds.reclaimable_bytes, 2000);
+
+        let deep = presets
+            .iter()
+            .find(|p| p.id == PresetId::DeepCaches)
+            .unwrap();
+        assert_eq!(deep.item_ids, vec!["model-t3".to_string()]);
+        assert_eq!(deep.reclaimable_bytes, 8000);
+    }
+
+    #[test]
+    fn get_savings_stats_aggregates_isolated_journal() {
+        let (_tmp, state, _provider) = sample_state_with_tmp();
+
+        // Empty journal returns zeroed stats with all 4 categories present.
+        let initial = state.compute_savings_stats().unwrap();
+        assert_eq!(initial.total_freed_bytes, 0);
+        assert_eq!(initial.total_runs, 0);
+        assert_eq!(initial.total_items_cleaned, 0);
+        assert_eq!(initial.by_category.len(), 4);
+
+        let journal = state.journal();
+        journal
+            .append(&AuditEntry {
+                run_id: "run-1".to_string(),
+                timestamp: "2026-12-01T10:00:00Z".to_string(),
+                action: "trash".to_string(),
+                path: "/tmp/a".to_string(),
+                rule_id: "antigravity.browser_recordings".to_string(),
+                category: Some(Category::AgentData),
+                freed_bytes: 5_000,
+                status: "trashed".to_string(),
+                trashed_location: Some("/Trash/a".to_string()),
+                error: None,
+            })
+            .unwrap();
+        journal
+            .append(&AuditEntry {
+                run_id: "run-1".to_string(),
+                timestamp: "2026-12-01T10:00:01Z".to_string(),
+                action: "trash".to_string(),
+                path: "/tmp/b".to_string(),
+                rule_id: "project.rust_target".to_string(),
+                category: Some(Category::ProjectBuilds),
+                freed_bytes: 7_000,
+                status: "deleted".to_string(),
+                trashed_location: None,
+                error: None,
+            })
+            .unwrap();
+        // Undo `/tmp/a` from run-1 -> must net out of lifetime savings.
+        journal
+            .append(&AuditEntry {
+                run_id: "run-1".to_string(),
+                timestamp: "2026-12-01T10:05:00Z".to_string(),
+                action: "undo".to_string(),
+                path: "/tmp/a".to_string(),
+                rule_id: "antigravity.browser_recordings".to_string(),
+                category: Some(Category::AgentData),
+                freed_bytes: 0,
+                status: "restored".to_string(),
+                trashed_location: None,
+                error: None,
+            })
+            .unwrap();
+
+        let stats = state.compute_savings_stats().unwrap();
+        assert_eq!(stats.total_freed_bytes, 7_000);
+        assert_eq!(stats.total_runs, 1);
+        assert_eq!(stats.total_items_cleaned, 1);
+        assert_eq!(
+            stats.by_category.get(&Category::AgentData).copied(),
+            Some(0)
+        );
+        assert_eq!(
+            stats.by_category.get(&Category::ProjectBuilds).copied(),
+            Some(7_000)
+        );
+        assert_eq!(stats.daily_series.len(), 1);
+        assert_eq!(stats.daily_series[0].date, "2026-12-01");
+        assert_eq!(stats.daily_series[0].freed_bytes, 7_000);
+    }
+
+    #[test]
+    fn window_state_bounds_validation_and_persistence() {
+        let primary = MonitorBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let left_secondary = MonitorBounds {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+
+        // Valid state on primary monitor.
+        let valid = WindowState {
+            width: 1180,
+            height: 780,
+            x: 120,
+            y: 80,
+            maximized: false,
+        };
+        assert_eq!(validate_window_state(&valid, &[primary]), Some(valid));
+
+        // Valid state on negative-X left monitor.
+        let on_left = WindowState {
+            width: 1280,
+            height: 820,
+            x: -1600,
+            y: 100,
+            maximized: true,
+        };
+        assert_eq!(
+            validate_window_state(&on_left, &[primary, left_secondary]),
+            Some(on_left)
+        );
+
+        // Off-screen (e.g. disconnected external monitor on right) -> rejected.
+        let offscreen = WindowState {
+            width: 1180,
+            height: 780,
+            x: 2400,
+            y: 100,
+            maximized: false,
+        };
+        assert_eq!(validate_window_state(&offscreen, &[primary]), None);
+
+        // Undersized bounds (< 900x640) -> rejected.
+        let too_narrow = WindowState {
+            width: 899,
+            height: 780,
+            x: 100,
+            y: 100,
+            maximized: false,
+        };
+        assert_eq!(validate_window_state(&too_narrow, &[primary]), None);
+
+        let too_short = WindowState {
+            width: 1000,
+            height: 639,
+            x: 100,
+            y: 100,
+            maximized: false,
+        };
+        assert_eq!(validate_window_state(&too_short, &[primary]), None);
+
+        // Barely grazing monitor edge (20px overlap < 100px minimum) -> rejected.
+        let grazing = WindowState {
+            width: 1180,
+            height: 780,
+            x: 1900,
+            y: 100,
+            maximized: false,
+        };
+        assert_eq!(validate_window_state(&grazing, &[primary]), None);
+
+        // Top drag strip far above monitor top edge -> rejected.
+        let lost_titlebar = WindowState {
+            width: 1180,
+            height: 780,
+            x: 100,
+            y: -200,
+            maximized: false,
+        };
+        assert_eq!(validate_window_state(&lost_titlebar, &[primary]), None);
+
+        // Empty monitor list -> rejected.
+        assert_eq!(validate_window_state(&valid, &[]), None);
+
+        // Oversized window (e.g. saved on 4K display, restored on 1080p) -> clamped cleanly.
+        let oversized = WindowState {
+            width: 2600,
+            height: 1500,
+            x: 0,
+            y: 0,
+            maximized: false,
+        };
+        assert_eq!(
+            validate_window_state(&oversized, &[primary]),
+            Some(WindowState {
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                maximized: false,
+            })
+        );
+
+        // Atomic JSON save/load roundtrip + malformed JSON fallback.
+        let tmp = TempDir::new().unwrap();
+        let state_file = tmp.path().join("nested").join("window-state.json");
+        save_window_state(&state_file, &on_left).unwrap();
+        assert_eq!(load_window_state(&state_file), Some(on_left));
+
+        fs::write(&state_file, "{not-valid-json").unwrap();
+        assert_eq!(load_window_state(&state_file), None);
+    }
+
+    #[test]
+    fn tray_status_formatting_handles_all_states() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(format_tray_status_text(None, None), DEFAULT_STATUS_TEXT);
+        assert_eq!(format_tray_tooltip(None, None), DEFAULT_TOOLTIP);
+        assert_eq!(format_tray_status_text(None, Some(0)), DEFAULT_STATUS_TEXT);
+        assert_eq!(
+            format_tray_status_text(None, Some(10 * GB)),
+            "AgentSweep · Saved: 10.0 GB"
+        );
+        assert_eq!(
+            format_tray_tooltip(None, Some(10 * GB)),
+            "AgentSweep — Saved: 10.0 GB"
+        );
+        assert_eq!(
+            format_tray_status_text(Some(12 * GB), None),
+            "Reclaimable: 12.0 GB"
+        );
+        assert_eq!(
+            format_tray_status_text(Some(12 * GB), Some(36 * GB)),
+            "Reclaimable: 12.0 GB · Saved: 36.0 GB"
+        );
+        assert_eq!(
+            format_tray_tooltip(Some(12 * GB), Some(36 * GB)),
+            "AgentSweep — Reclaimable: 12.0 GB · Saved: 36.0 GB"
+        );
     }
 }

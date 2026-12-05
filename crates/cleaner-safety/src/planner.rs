@@ -242,4 +242,27 @@ fn merge_unique_decision(target: &mut SafetyDecision, other: &SafetyDecision) {
             target.reasons.push(reason.clone());
         }
     }
+    if target.stages.is_empty() {
+        target.stages = other.stages.clone();
+    } else if !other.stages.is_empty() {
+        let mut appended = false;
+        for incoming in &other.stages {
+            if let Some(existing) = target.stages.iter_mut().find(|s| s.stage == incoming.stage) {
+                if incoming.status > existing.status {
+                    existing.status = incoming.status;
+                }
+                for code in &incoming.reason_codes {
+                    if !existing.reason_codes.iter().any(|c| c == code) {
+                        existing.reason_codes.push(code.clone());
+                    }
+                }
+            } else {
+                target.stages.push(incoming.clone());
+                appended = true;
+            }
+        }
+        if appended {
+            target.stages.sort_by_key(|s| s.stage);
+        }
+    }
 }

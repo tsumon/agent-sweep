@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use walkdir::WalkDir;
@@ -606,14 +607,39 @@ pub fn reconcile_item_sizes<'a>(
     }
 }
 
+/// Entry-count stride for throttled [`MeasureOptions::progress_callback`] invocations.
+pub const MEASURE_PROGRESS_ENTRY_STRIDE: u64 = 512;
+/// Minimum elapsed duration between time-based [`MeasureOptions::progress_callback`] invocations.
+pub const MEASURE_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Throttled callback invoked during [`measure_path`] traversal with `(scanned_entries, current_path)`.
+pub type MeasureProgressCallback<'a> = dyn Fn(u64, &Path) + Send + Sync + 'a;
+
 /// Options governing a `measure_path` walk.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Default, Clone, Copy)]
 pub struct MeasureOptions<'a> {
     pub mount_guard: Option<&'a MountGuard>,
     pub cow_estimated: bool,
     pub hardlink_heavy: bool,
     pub cancel: Option<&'a AtomicBool>,
     pub progress_counter: Option<&'a AtomicU64>,
+    pub progress_callback: Option<&'a MeasureProgressCallback<'a>>,
+}
+
+impl fmt::Debug for MeasureOptions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeasureOptions")
+            .field("mount_guard", &self.mount_guard)
+            .field("cow_estimated", &self.cow_estimated)
+            .field("hardlink_heavy", &self.hardlink_heavy)
+            .field("cancel", &self.cancel)
+            .field("progress_counter", &self.progress_counter)
+            .field(
+                "progress_callback",
+                &self.progress_callback.map(|_| "<callback>"),
+            )
+            .finish()
+    }
 }
 
 /// Full measurement output for a single candidate path.
@@ -695,6 +721,7 @@ pub fn measure_path(
     let mut skipped_permissions: Vec<String> = Vec::new();
     let mut local_multi: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
     let mut visited_entries: u64 = 0;
+    let mut last_progress_emit = Instant::now();
 
     let walker = WalkDir::new(path)
         .follow_links(false)
@@ -704,7 +731,8 @@ pub fn measure_path(
             if entry.depth() == 0 {
                 return true;
             }
-            if entry.file_type().is_symlink() {
+            let ft = entry.file_type();
+            if ft.is_symlink() {
                 return false;
             }
             if let Some(guard) = mount_guard
@@ -712,16 +740,25 @@ pub fn measure_path(
             {
                 return false;
             }
-            if let Ok(meta) = entry.metadata() {
-                if is_symlink_or_reparse_point(&meta) {
-                    return false;
-                }
-                if meta.is_dir() && !MountGuard::same_device(root_dev, MountGuard::device_id(&meta))
-                {
-                    return false;
-                }
+            // Avoid calling `entry.metadata()` (an uncached `lstat()` syscall on Unix)
+            // for regular files inside `filter_entry` — only inspect directories here to
+            // enforce cross-device mount boundaries (and NTFS junctions on Windows).
+            if ft.is_dir() {
+                return !entry.metadata().is_ok_and(|meta| {
+                    is_symlink_or_reparse_point(&meta)
+                        || !MountGuard::same_device(root_dev, MountGuard::device_id(&meta))
+                });
             }
-            true
+            #[cfg(windows)]
+            {
+                !entry
+                    .metadata()
+                    .is_ok_and(|meta| is_symlink_or_reparse_point(&meta))
+            }
+            #[cfg(not(windows))]
+            {
+                true
+            }
         });
 
     for entry_res in walker {
@@ -729,9 +766,11 @@ pub fn measure_path(
         if (visited_entries & 0xFF) == 0 && is_cancelled(opts.cancel) {
             return Err(CoreError::Cancelled);
         }
-        if let Some(counter) = opts.progress_counter {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
+        let total_entries = if let Some(counter) = opts.progress_counter {
+            counter.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+        } else {
+            visited_entries
+        };
 
         let entry = match entry_res {
             Ok(e) => e,
@@ -746,6 +785,15 @@ pub fn measure_path(
                 continue;
             }
         };
+
+        if let Some(cb) = opts.progress_callback
+            && ((visited_entries & (MEASURE_PROGRESS_ENTRY_STRIDE - 1)) == 0
+                || ((visited_entries & 0x3F) == 0
+                    && last_progress_emit.elapsed() >= MEASURE_PROGRESS_MIN_INTERVAL))
+        {
+            last_progress_emit = Instant::now();
+            cb(total_entries, entry.path());
+        }
 
         let meta = match entry.metadata() {
             Ok(m) => m,

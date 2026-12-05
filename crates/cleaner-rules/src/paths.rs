@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use cleaner_core::{
-    DiscoveryContext, PathProvider, SizeBreakdown, is_forbidden_scan_root, metadata_mtime_ms,
-    physical_file_size,
+    DiscoveryContext, InodeTracker, MeasureOptions, MountGuard, PathProvider, SizeBreakdown,
+    is_forbidden_scan_root, measure_path, metadata_mtime_ms, physical_file_size,
 };
 
 /// Operating system target for cross-platform path resolution.
@@ -45,6 +46,8 @@ pub enum VsCodeFork {
     Windsurf,
     Antigravity,
     VSCodium,
+    Kiro,
+    Trae,
 }
 
 impl VsCodeFork {
@@ -56,6 +59,8 @@ impl VsCodeFork {
         Self::Windsurf,
         Self::Antigravity,
         Self::VSCodium,
+        Self::Kiro,
+        Self::Trae,
     ];
 
     /// Directory name under `Application Support` / `%APPDATA%` / `$XDG_CONFIG_HOME`.
@@ -67,6 +72,8 @@ impl VsCodeFork {
             Self::Windsurf => "Windsurf",
             Self::Antigravity => "Antigravity",
             Self::VSCodium => "VSCodium",
+            Self::Kiro => "Kiro",
+            Self::Trae => "Trae",
         }
     }
 
@@ -79,6 +86,8 @@ impl VsCodeFork {
             Self::Windsurf => "windsurf",
             Self::Antigravity => "antigravity",
             Self::VSCodium => "vscodium",
+            Self::Kiro => "kiro",
+            Self::Trae => "trae",
         }
     }
 
@@ -91,6 +100,8 @@ impl VsCodeFork {
             Self::Windsurf => "Windsurf",
             Self::Antigravity => "Antigravity",
             Self::VSCodium => "VSCodium",
+            Self::Kiro => "Kiro",
+            Self::Trae => "Trae",
         }
     }
 
@@ -103,6 +114,8 @@ impl VsCodeFork {
             Self::Windsurf => &["Windsurf", "windsurf"],
             Self::Antigravity => &["Antigravity", "antigravity", "agy"],
             Self::VSCodium => &["VSCodium", "codium"],
+            Self::Kiro => &["Kiro", "kiro", "Kiro Helper"],
+            Self::Trae => &["Trae", "trae", "Trae Helper"],
         }
     }
 
@@ -115,6 +128,8 @@ impl VsCodeFork {
             Self::Windsurf => Some(".windsurf-server"),
             Self::Antigravity => Some(".antigravity-server"),
             Self::VSCodium => Some(".vscodium-server"),
+            Self::Kiro => Some(".kiro-server"),
+            Self::Trae => Some(".trae-server"),
         }
     }
 }
@@ -371,33 +386,39 @@ pub fn effective_scan_roots(ctx: &DiscoveryContext<'_>) -> Vec<PathBuf> {
     roots
 }
 
-/// Computes the newest modification time (Unix epoch ms) of a path and its immediate
-/// (up to depth 2) non-symlink descendants, without opening any files.
+/// Computes the newest modification time (Unix epoch ms) of a path and its non-symlink
+/// descendants up to depth 3 (so nested `.system_generated/{steps,logs}/*` mtimes accurately
+/// protect active agent sessions), without opening any files.
 pub fn shallow_max_mtime_ms(path: &Path) -> Option<i64> {
     let meta = fs::symlink_metadata(path).ok()?;
     let mut max_ms = metadata_mtime_ms(&meta);
 
-    if meta.file_type().is_dir()
-        && let Ok(entries) = fs::read_dir(path)
-    {
-        for entry in entries.flatten().take(256) {
-            let Ok(child_meta) = fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            max_ms = max_ms.max(metadata_mtime_ms(&child_meta));
-            if child_meta.file_type().is_dir()
-                && let Ok(sub_entries) = fs::read_dir(entry.path())
-            {
-                for sub in sub_entries.flatten().take(128) {
-                    if let Ok(sub_meta) = fs::symlink_metadata(sub.path()) {
-                        max_ms = max_ms.max(metadata_mtime_ms(&sub_meta));
-                    }
-                }
-            }
-        }
+    if meta.file_type().is_dir() {
+        shallow_max_mtime_walk(path, 1, 3, &mut max_ms);
     }
 
     Some(max_ms)
+}
+
+fn shallow_max_mtime_walk(dir: &Path, depth: usize, max_depth: usize, max_ms: &mut i64) {
+    let cap = match depth {
+        1 => 256,
+        2 => 128,
+        _ => 64,
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten().take(cap) {
+        let child_path = entry.path();
+        let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
+            continue;
+        };
+        *max_ms = (*max_ms).max(metadata_mtime_ms(&child_meta));
+        if depth < max_depth && child_meta.file_type().is_dir() {
+            shallow_max_mtime_walk(&child_path, depth + 1, max_depth, max_ms);
+        }
+    }
 }
 
 /// Returns `true` if `path` has not been modified within the last `active_days` days.
@@ -438,6 +459,28 @@ pub fn measure_advisory_file(path: &Path) -> Option<(SizeBreakdown, i64)> {
         },
         mtime,
     ))
+}
+
+/// Measures a read-only advisory directory (such as a Rustup toolchain or Colima profile dir),
+/// reporting honest physical & logical bytes while keeping `reclaimable_now_bytes = 0`.
+pub fn measure_advisory_dir(
+    path: &Path,
+    mount_guard: &MountGuard,
+    cancel: &AtomicBool,
+) -> (SizeBreakdown, i64) {
+    let tracker = InodeTracker::new();
+    let opts = MeasureOptions {
+        mount_guard: Some(mount_guard),
+        cancel: Some(cancel),
+        ..MeasureOptions::default()
+    };
+    match measure_path(path, &tracker, &opts) {
+        Ok(mut m) => {
+            m.size.reclaimable_now_bytes = 0;
+            (m.size, m.last_modified_ms)
+        }
+        Err(_) => (SizeBreakdown::default(), 0),
+    }
 }
 
 #[cfg(test)]
@@ -494,5 +537,58 @@ mod tests {
         let linux_code =
             vscode_family_data_dirs_for_os(&provider, TargetOs::Linux, VsCodeFork::Code);
         assert!(linux_code.contains(&provider.home.join(".vscode-server").join("data")));
+
+        // Kiro & Trae resolve across macOS, Windows, and Linux
+        for (fork, dir_name, remote_dir) in [
+            (VsCodeFork::Kiro, "Kiro", ".kiro-server"),
+            (VsCodeFork::Trae, "Trae", ".trae-server"),
+        ] {
+            let mac = vscode_family_data_dirs_for_os(&provider, TargetOs::MacOs, fork);
+            assert!(
+                mac.contains(
+                    &provider
+                        .home
+                        .join("Library")
+                        .join("Application Support")
+                        .join(dir_name)
+                )
+            );
+            let win = vscode_family_data_dirs_for_os(&provider, TargetOs::Windows, fork);
+            assert_eq!(win, vec![tmp.path().join("Roaming").join(dir_name)]);
+            let lin = vscode_family_data_dirs_for_os(&provider, TargetOs::Linux, fork);
+            assert!(lin.contains(&tmp.path().join("xdg-cfg").join(dir_name)));
+            assert!(lin.contains(&provider.home.join(remote_dir).join("data")));
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn shallow_max_mtime_ms_checks_depth_three_nested_steps() {
+        use filetime::{FileTime, set_file_mtime};
+
+        let tmp = TempDir::new().unwrap();
+        let session = tmp.path().join("session-1");
+        let sys_gen = session.join(".system_generated");
+        let steps = sys_gen.join("steps");
+        let depth3_file = steps.join("step-1.json");
+        fs::create_dir_all(&steps).unwrap();
+        fs::write(&depth3_file, b"{}").unwrap();
+
+        let fifteen_days_ago =
+            FileTime::from_system_time(SystemTime::now() - Duration::from_secs(15 * 86_400));
+        // Age root, depth-1, and depth-2 dirs while keeping depth-3 file fresh!
+        set_file_mtime(&steps, fifteen_days_ago).unwrap();
+        set_file_mtime(&sys_gen, fifteen_days_ago).unwrap();
+        set_file_mtime(&session, fifteen_days_ago).unwrap();
+
+        // Depth-3 fresh file must keep the session protected as NOT older than 7 days.
+        assert!(!is_older_than_days(&session, 7));
+
+        // Once the depth-3 file is also aged, the session becomes older than 7 days.
+        set_file_mtime(&depth3_file, fifteen_days_ago).unwrap();
+        set_file_mtime(&steps, fifteen_days_ago).unwrap();
+        set_file_mtime(&sys_gen, fifteen_days_ago).unwrap();
+        set_file_mtime(&session, fifteen_days_ago).unwrap();
+        assert!(is_older_than_days(&session, 7));
     }
 }

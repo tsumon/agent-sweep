@@ -9,8 +9,8 @@ use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
 use cleaner_core::{
-    AuditEntry, DoctorReport, ExecutionItemStatus, ExecutionReport, PlanManifest, SafetyStatus,
-    ScanReport, UndoReport,
+    AuditEntry, Category, DoctorReport, ExecutionItemStatus, ExecutionReport, ItemChildrenReport,
+    PlanManifest, SafetyStatus, SavingsStats, ScanReport, UndoReport,
 };
 use filetime::FileTime;
 use tempfile::TempDir;
@@ -93,7 +93,9 @@ impl IsolatedEnv {
             .env("PUPPETEER_CACHE_DIR", fake_cache.join("puppeteer"))
             .env("SE_CACHE_PATH", fake_cache.join("selenium"))
             .env("HOMEBREW_CACHE", fake_cache.join("Homebrew"))
-            .env_remove("VIRTUAL_ENV");
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR_FORCE");
         cmd
     }
 
@@ -611,5 +613,403 @@ fn scan_all_categories_without_category_flag_and_include_caution_and_whitelist_i
     assert!(
         wl_plan.items.is_empty(),
         "whitelisted project must not be selected into plan"
+    );
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq_ch in chars.by_ref() {
+                if ('@'..='~').contains(&seq_ch) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[test]
+fn completions_generates_scripts_for_all_supported_shells() {
+    let env = IsolatedEnv::new();
+
+    let mut zsh_cmd = env.cmd();
+    zsh_cmd.args(["completions", "zsh"]);
+    let zsh_out = run_ok(zsh_cmd);
+    let zsh_text = String::from_utf8_lossy(&zsh_out.stdout);
+    assert!(
+        zsh_text.contains("#compdef agent-sweep"),
+        "zsh completion must start with #compdef agent-sweep"
+    );
+    assert!(zsh_text.contains("completions"));
+    assert!(zsh_text.contains("inspect"));
+    assert!(zsh_text.contains("stats"));
+
+    for shell in ["bash", "fish", "powershell", "elvish"] {
+        let mut cmd = env.cmd();
+        cmd.args(["completions", shell]);
+        let out = run_ok(cmd);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.trim().is_empty() && text.contains("agent-sweep"),
+            "completions {shell} must emit a non-empty completion script for agent-sweep"
+        );
+    }
+}
+
+#[test]
+fn scan_preset_filters_displayed_report_and_generated_plan() {
+    let env = IsolatedEnv::new();
+    let (_old_proj, old_nm) = env.create_js_project("legacy-preset", 30);
+    let (_active_proj, active_nm) = env.create_js_project("active-preset", 0);
+
+    // Create an old T2 Claude Code JSONL transcript inside isolated fake-home.
+    let claude_proj = env
+        .home
+        .join(".claude")
+        .join("projects")
+        .join("demo-preset");
+    fs::create_dir_all(&claude_proj).expect("create claude project dir");
+    let transcript = claude_proj.join("session-old.jsonl");
+    fs::write(&transcript, vec![b't'; 4096]).expect("write fake transcript");
+    let old_time = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
+    let ft = FileTime::from_system_time(old_time);
+    #[allow(deprecated)]
+    filetime::set_file_mtime(&transcript, ft).expect("backdate transcript");
+    #[allow(deprecated)]
+    filetime::set_file_mtime(&claude_proj, ft).expect("backdate claude dir");
+
+    let old_nm_canon = canonical_or_self(&old_nm);
+    let active_nm_canon = canonical_or_self(&active_nm);
+    let transcript_canon = canonical_or_self(&transcript);
+
+    // 1. `--preset safe-quick` keeps ONLY T1 + Allow items (old_nm) in both JSON report & plan.
+    let safe_plan_path = env.tmp.path().join("safe-quick-plan.json");
+    let mut safe_cmd = env.cmd();
+    safe_cmd
+        .arg("scan")
+        .arg("--root")
+        .arg(&env.workspace)
+        .arg("--preset")
+        .arg("safe-quick")
+        .arg("--json")
+        .arg("--plan")
+        .arg(&safe_plan_path);
+    let safe_out = run_ok(safe_cmd);
+    let safe_report: ScanReport =
+        serde_json::from_slice(&safe_out.stdout).expect("parse safe-quick ScanReport");
+
+    assert!(
+        safe_report
+            .items
+            .iter()
+            .any(|i| canonical_or_self(&i.path) == old_nm_canon),
+        "safe-quick preset must include T1 allowed old node_modules"
+    );
+    assert!(
+        !safe_report
+            .items
+            .iter()
+            .any(|i| canonical_or_self(&i.path) == active_nm_canon),
+        "safe-quick preset must exclude blocked active project"
+    );
+    assert!(
+        !safe_report
+            .items
+            .iter()
+            .any(|i| canonical_or_self(&i.path) == transcript_canon),
+        "safe-quick preset must exclude T2 caution transcript"
+    );
+    assert!(safe_report.totals.reclaimable_now_bytes > 0);
+
+    let safe_plan: PlanManifest =
+        serde_json::from_str(&fs::read_to_string(&safe_plan_path).unwrap())
+            .expect("parse safe-quick PlanManifest");
+    assert!(safe_plan.verify_sha256().expect("verify plan sha256"));
+    assert!(
+        safe_plan
+            .items
+            .iter()
+            .any(|i| canonical_or_self(&i.canonical_path) == old_nm_canon)
+    );
+    assert!(
+        !safe_plan
+            .items
+            .iter()
+            .any(|i| canonical_or_self(&i.canonical_path) == transcript_canon)
+    );
+
+    // 2. `--preset ai-media-logs` selects actionable AgentData items (transcript) and skips builds.
+    let ai_plan_path = env.tmp.path().join("ai-media-plan.json");
+    let mut ai_cmd = env.cmd();
+    ai_cmd
+        .arg("scan")
+        .arg("--root")
+        .arg(&env.workspace)
+        .arg("--preset")
+        .arg("ai-media-logs")
+        .arg("--json")
+        .arg("--plan")
+        .arg(&ai_plan_path);
+    let ai_out = run_ok(ai_cmd);
+    let ai_report: ScanReport =
+        serde_json::from_slice(&ai_out.stdout).expect("parse ai-media-logs ScanReport");
+    assert!(
+        ai_report
+            .items
+            .iter()
+            .any(|i| canonical_or_self(&i.path) == transcript_canon),
+        "ai-media-logs preset must include actionable AgentData transcript"
+    );
+    assert!(
+        !ai_report
+            .items
+            .iter()
+            .any(|i| canonical_or_self(&i.path) == old_nm_canon),
+        "ai-media-logs preset must exclude ProjectBuilds items"
+    );
+
+    let ai_plan: PlanManifest = serde_json::from_str(&fs::read_to_string(&ai_plan_path).unwrap())
+        .expect("parse ai-media-logs PlanManifest");
+    assert!(ai_plan.verify_sha256().expect("verify ai plan sha256"));
+    assert!(
+        ai_plan
+            .items
+            .iter()
+            .any(|i| canonical_or_self(&i.canonical_path) == transcript_canon)
+    );
+}
+
+#[test]
+fn inspect_subcommand_renders_camel_case_json_and_truncated_bars() {
+    let env = IsolatedEnv::new();
+    let target = env.workspace.join("inspect-fixture");
+    let big_dir = target.join("big-dir");
+    let mid_dir = target.join("mid-dir");
+    fs::create_dir_all(&big_dir).expect("create big-dir");
+    fs::create_dir_all(&mid_dir).expect("create mid-dir");
+
+    fs::write(big_dir.join("chunk-a.bin"), vec![b'a'; 16_384]).expect("write chunk-a");
+    fs::write(big_dir.join("chunk-b.bin"), vec![b'b'; 8_192]).expect("write chunk-b");
+    fs::write(mid_dir.join("mid.bin"), vec![b'm'; 12_288]).expect("write mid");
+    fs::write(target.join("small-1.txt"), vec![b'1'; 2_048]).expect("write small-1");
+    fs::write(target.join("small-2.txt"), vec![b'2'; 1_024]).expect("write small-2");
+    fs::write(target.join("small-3.txt"), vec![b'3'; 512]).expect("write small-3");
+
+    // 1. JSON mode with `--limit 2`
+    let mut json_cmd = env.cmd();
+    json_cmd
+        .arg("inspect")
+        .arg(&target)
+        .arg("--limit")
+        .arg("2")
+        .arg("--json");
+    let json_out = run_ok(json_cmd);
+
+    let raw_val: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse inspect JSON value");
+    assert!(raw_val.get("totalPhysicalBytes").is_some());
+    assert!(raw_val.get("totalChildrenCount").is_some());
+    assert!(raw_val.get("otherBytes").is_some());
+    assert!(raw_val.get("otherCount").is_some());
+    assert!(raw_val["children"][0].get("isDir").is_some());
+    assert!(raw_val["children"][0].get("physicalBytes").is_some());
+    assert!(raw_val["children"][0].get("fileCount").is_some());
+
+    let report: ItemChildrenReport =
+        serde_json::from_slice(&json_out.stdout).expect("parse ItemChildrenReport");
+    assert_eq!(report.total_children_count, 5);
+    assert_eq!(report.children.len(), 2);
+    assert!(report.truncated);
+    assert_eq!(report.other_count, 3);
+    assert!(report.other_bytes > 0);
+    assert_eq!(report.children[0].name, "big-dir");
+    assert!(report.children[0].is_dir);
+    assert_eq!(report.children[0].file_count, 2);
+
+    // 2. Human tabular output with bars and `Other 3 items` truncation line.
+    let mut human_cmd = env.cmd();
+    human_cmd
+        .arg("inspect")
+        .arg(&target)
+        .arg("--limit")
+        .arg("2");
+    let human_out = run_ok(human_cmd);
+    let human_text = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_text.contains("AgentSweep Path Inspector"));
+    assert!(human_text.contains("big-dir"));
+    assert!(human_text.contains("Other 3 items"));
+    assert!(human_text.contains('█'));
+    assert!(human_text.contains('░'));
+}
+
+#[test]
+fn stats_subcommand_reports_cumulative_savings_after_isolated_permanent_clean() {
+    let env = IsolatedEnv::new();
+
+    // 1. Fresh isolated journal -> zero stats with canonical camelCase category keys.
+    let mut empty_cmd = env.cmd();
+    empty_cmd.args(["stats", "--json"]);
+    let empty_out = run_ok(empty_cmd);
+    let empty_val: serde_json::Value =
+        serde_json::from_slice(&empty_out.stdout).expect("parse empty stats JSON");
+    assert_eq!(empty_val["totalFreedBytes"], 0);
+    assert_eq!(empty_val["totalRuns"], 0);
+    assert_eq!(empty_val["totalItemsCleaned"], 0);
+    assert!(empty_val["byCategory"].get("agentData").is_some());
+    assert!(empty_val["byCategory"].get("projectBuilds").is_some());
+    assert!(empty_val["byCategory"].get("toolCaches").is_some());
+    assert!(empty_val["byCategory"].get("modelsDocker").is_some());
+
+    // 2. Execute an isolated permanent clean on an old JS project.
+    let (_old_proj, old_nm) = env.create_js_project("legacy-stats", 30);
+    let plan_path = env.tmp.path().join("stats-perm-plan.json");
+
+    let mut scan_cmd = env.cmd();
+    scan_cmd
+        .arg("scan")
+        .arg("--root")
+        .arg(&env.workspace)
+        .arg("--preset")
+        .arg("safe-quick")
+        .arg("--mode")
+        .arg("permanent")
+        .arg("--json")
+        .arg("--plan")
+        .arg(&plan_path);
+    run_ok(scan_cmd);
+
+    let mut exec_cmd = env.cmd();
+    exec_cmd
+        .arg("clean")
+        .arg("--plan")
+        .arg(&plan_path)
+        .arg("--yes")
+        .arg("--permanent")
+        .arg("--i-understand-permanent")
+        .arg("--json");
+    let exec_out = run_ok(exec_cmd);
+    let exec_report: ExecutionReport =
+        serde_json::from_slice(&exec_out.stdout).expect("parse ExecutionReport");
+    assert_eq!(exec_report.succeeded_count, 1);
+    assert!(!old_nm.exists());
+
+    // 3. `stats --json` reflects the cleaned projectBuilds item and daily bucket.
+    let mut stats_json_cmd = env.cmd();
+    stats_json_cmd.args(["stats", "--json"]);
+    let stats_json_out = run_ok(stats_json_cmd);
+    let stats: SavingsStats =
+        serde_json::from_slice(&stats_json_out.stdout).expect("parse SavingsStats");
+    assert!(stats.total_freed_bytes > 0);
+    assert_eq!(stats.total_runs, 1);
+    assert_eq!(stats.total_items_cleaned, 1);
+    assert!(
+        stats
+            .by_category
+            .get(&Category::ProjectBuilds)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    );
+    assert_eq!(stats.daily_series.len(), 1);
+    assert_eq!(stats.daily_series[0].run_count, 1);
+
+    // 4. Human `stats` renders category bars and daily trend cleanly.
+    let mut stats_human_cmd = env.cmd();
+    stats_human_cmd.arg("stats");
+    let stats_human_out = run_ok(stats_human_cmd);
+    let stats_text = String::from_utf8_lossy(&stats_human_out.stdout);
+    assert!(stats_text.contains("AgentSweep Cumulative Savings"));
+    assert!(stats_text.contains("Project Builds"));
+    assert!(stats_text.contains(&stats.daily_series[0].date));
+    assert!(stats_text.contains('█'));
+}
+
+#[test]
+fn color_flags_and_env_vars_preserve_exact_table_alignment_and_respect_no_color() {
+    let env = IsolatedEnv::new();
+    let (_old_proj, _old_nm) = env.create_js_project("color-demo", 30);
+    let plan_path = env.tmp.path().join("color-plan.json");
+
+    let mut scan_cmd = env.cmd();
+    scan_cmd
+        .arg("scan")
+        .arg("--root")
+        .arg(&env.workspace)
+        .arg("--category")
+        .arg("project-builds")
+        .arg("--json")
+        .arg("--plan")
+        .arg(&plan_path);
+    run_ok(scan_cmd);
+
+    // 1. `--color always` emits ANSI escapes; `--no-color` disables them; stripped output matches byte-for-byte!
+    let mut colored_cmd = env.cmd();
+    colored_cmd
+        .arg("--color")
+        .arg("always")
+        .arg("clean")
+        .arg("--plan")
+        .arg(&plan_path)
+        .arg("--dry-run");
+    let colored_out = run_ok(colored_cmd);
+    let colored_text = String::from_utf8_lossy(&colored_out.stdout);
+    assert!(
+        colored_text.contains("\x1b["),
+        "--color always must emit ANSI escape sequences"
+    );
+
+    let mut plain_cmd = env.cmd();
+    plain_cmd
+        .arg("--color")
+        .arg("always")
+        .arg("--no-color")
+        .arg("clean")
+        .arg("--plan")
+        .arg(&plan_path)
+        .arg("--dry-run");
+    let plain_out = run_ok(plain_cmd);
+    let plain_text = String::from_utf8_lossy(&plain_out.stdout);
+    assert!(
+        !plain_text.contains("\x1b["),
+        "--no-color must suppress all ANSI escape sequences"
+    );
+    assert_eq!(
+        strip_ansi_escapes(&colored_text),
+        plain_text,
+        "ANSI-styled table columns must align byte-for-byte with plain output once escapes are stripped"
+    );
+
+    // 2. `CLICOLOR_FORCE=1` enables color in non-TTY pipes; `NO_COLOR=1` overrides it cleanly.
+    let mut forced_cmd = env.cmd();
+    forced_cmd
+        .env("CLICOLOR_FORCE", "1")
+        .arg("clean")
+        .arg("--plan")
+        .arg(&plan_path)
+        .arg("--dry-run");
+    let forced_out = run_ok(forced_cmd);
+    assert!(
+        String::from_utf8_lossy(&forced_out.stdout).contains("\x1b["),
+        "CLICOLOR_FORCE=1 must enable ANSI colors under --color auto"
+    );
+
+    let mut no_color_env_cmd = env.cmd();
+    no_color_env_cmd
+        .env("CLICOLOR_FORCE", "1")
+        .env("NO_COLOR", "1")
+        .arg("clean")
+        .arg("--plan")
+        .arg(&plan_path)
+        .arg("--dry-run");
+    let no_color_env_out = run_ok(no_color_env_cmd);
+    assert!(
+        !String::from_utf8_lossy(&no_color_env_out.stdout).contains("\x1b["),
+        "NO_COLOR=1 must disable ANSI colors under --color auto"
     );
 }

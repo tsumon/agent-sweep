@@ -1,24 +1,88 @@
-// Settings (Scan Roots, Active-Days Slider, Whitelist, Categories, Appearance, Doctor)
-// AND Audit History & Undo Restore views.
+// Settings Bento (Scan Roots, Custom Gradient Active-Days Slider, Visual Theme & Language Cards,
+// Category Toggles, 2-Col Whitelist, System Doctor) AND History Vertical Timeline + Lifetime Savings Hero.
 import { t, formatDoctorNotice } from '../i18n.js';
 import {
   escapeHtml,
   formatBytes,
+  splitFormattedBytes,
+  formatCount,
   formatRelativeTime,
   formatDateTime,
   middleEllipsis
 } from '../format.js';
+import { renderIcon, getCategoryIcon, getItemToolIcon } from '../icons.js';
 import { CATEGORY_ORDER, getState } from '../state.js';
 
+const ACTIVE_DAYS_TICKS = [3, 7, 14, 30, 60];
+const collapsedHistoryRuns = new Set();
+
 // ============================================================================
-// 1. SETTINGS & SYSTEM DOCTOR VIEW
+// 1. SETTINGS & SYSTEM DOCTOR BENTO VIEW
 // ============================================================================
+function renderThemePreviewCard(mode, activeTheme, title, desc) {
+  const isActive = activeTheme === mode;
+  return `
+    <button
+      type="button"
+      class="theme-preview-card theme-swatch-${escapeHtml(mode)} ${isActive ? 'is-active' : ''}"
+      data-select-theme="${escapeHtml(mode)}"
+      aria-pressed="${isActive ? 'true' : 'false'}"
+    >
+      <div class="theme-mini-window" aria-hidden="true">
+        <div class="theme-mini-sidebar">
+          <span class="mini-dots"><i></i><i></i><i></i></span>
+          <span class="mini-nav-bar is-accent"></span>
+          <span class="mini-nav-bar"></span>
+          <span class="mini-nav-bar"></span>
+        </div>
+        <div class="theme-mini-main">
+          <span class="mini-topbar"></span>
+          <div class="mini-bento">
+            <span class="mini-card mini-card-hero"></span>
+            <span class="mini-card mini-card-side"></span>
+          </div>
+          <div class="mini-cards-row">
+            <span class="mini-chip"></span>
+            <span class="mini-chip"></span>
+            <span class="mini-chip"></span>
+          </div>
+        </div>
+        ${isActive ? `<span class="theme-check-ring">${renderIcon('check', '', 11)}</span>` : ''}
+      </div>
+      <div class="theme-preview-meta">
+        <span class="theme-preview-title">${escapeHtml(title)}</span>
+        <span class="theme-preview-desc">${escapeHtml(desc)}</span>
+      </div>
+    </button>
+  `;
+}
+
+function renderLangCard(code, activeLang, title, desc) {
+  const isActive = activeLang === code;
+  return `
+    <button
+      type="button"
+      class="lang-choice-card ${isActive ? 'is-active' : ''}"
+      data-select-lang="${escapeHtml(code)}"
+      aria-pressed="${isActive ? 'true' : 'false'}"
+    >
+      <div class="lang-choice-head">
+        <span class="lang-choice-title">${escapeHtml(title)}</span>
+        ${isActive ? `<span class="lang-check-dot">${renderIcon('check', '', 11)}</span>` : ''}
+      </div>
+      <span class="lang-choice-desc">${escapeHtml(desc)}</span>
+    </button>
+  `;
+}
+
 export function renderSettings(container, callbacks) {
   const { config, doctor } = getState();
   const scanRoots = config.scanRoots || [];
   const whitelistPaths = config.whitelistPaths || [];
   const whitelistGlobs = config.whitelistGlobs || [];
   const enabledSet = new Set(config.enabledCategories || CATEGORY_ORDER);
+  const activeDays = Math.min(90, Math.max(1, Number(config.activeDaysThreshold) || 7));
+  const sliderPct = (((activeDays - 1) / 89) * 100).toFixed(1);
 
   const rootsHtml =
     scanRoots.length > 0
@@ -26,13 +90,16 @@ export function renderSettings(container, callbacks) {
           .map(
             (root, idx) => `
           <div class="path-item">
-            <span class="path-item-text mono" title="${escapeHtml(root)}">${escapeHtml(root)}</span>
+            <span class="path-item-left">
+              <span class="path-item-icon" aria-hidden="true">${renderIcon('folder', '', 13)}</span>
+              <span class="path-item-text mono" title="${escapeHtml(root)}">${escapeHtml(root)}</span>
+            </span>
             <button type="button" class="btn btn-ghost btn-xs" data-remove-root="${idx}">${escapeHtml(t('settings.removeBtn'))}</button>
           </div>
         `
           )
           .join('')
-      : `<div style="font-size:12px;color:var(--text-muted)">${escapeHtml(t('settings.emptyList'))}</div>`;
+      : `<div class="settings-empty-note">${escapeHtml(t('settings.emptyList'))}</div>`;
 
   const wlPathsHtml =
     whitelistPaths.length > 0
@@ -40,13 +107,16 @@ export function renderSettings(container, callbacks) {
           .map(
             (p, idx) => `
           <div class="path-item">
-            <span class="path-item-text mono" title="${escapeHtml(p)}">${escapeHtml(p)}</span>
+            <span class="path-item-left">
+              <span class="path-item-icon" aria-hidden="true">${renderIcon('shieldCheck', '', 13)}</span>
+              <span class="path-item-text mono" title="${escapeHtml(p)}">${escapeHtml(p)}</span>
+            </span>
             <button type="button" class="btn btn-ghost btn-xs" data-remove-wl-path="${idx}">${escapeHtml(t('settings.removeBtn'))}</button>
           </div>
         `
           )
           .join('')
-      : `<div style="font-size:12px;color:var(--text-muted)">${escapeHtml(t('settings.emptyList'))}</div>`;
+      : `<div class="settings-empty-note">${escapeHtml(t('settings.emptyList'))}</div>`;
 
   const wlGlobsHtml =
     whitelistGlobs.length > 0
@@ -54,22 +124,25 @@ export function renderSettings(container, callbacks) {
           .map(
             (g, idx) => `
           <div class="path-item">
-            <span class="path-item-text mono">${escapeHtml(g)}</span>
+            <span class="path-item-left">
+              <span class="path-item-icon" aria-hidden="true">${renderIcon('filter', '', 13)}</span>
+              <span class="path-item-text mono">${escapeHtml(g)}</span>
+            </span>
             <button type="button" class="btn btn-ghost btn-xs" data-remove-wl-glob="${idx}">${escapeHtml(t('settings.removeBtn'))}</button>
           </div>
         `
           )
           .join('')
-      : `<div style="font-size:12px;color:var(--text-muted)">${escapeHtml(t('settings.emptyList'))}</div>`;
+      : `<div class="settings-empty-note">${escapeHtml(t('settings.emptyList'))}</div>`;
 
   const catTogglesHtml = CATEGORY_ORDER.map(
     (cat) => `
-    <div class="toggle-row">
-      <div style="display:flex;align-items:center;gap:9px;min-width:0">
-        <span class="cat-dot cat-${cat}" style="background:var(--cat-color)"></span>
-        <div style="min-width:0">
-          <div style="font-weight:600;font-size:13px">${escapeHtml(t('categories.' + cat))}</div>
-          <div style="font-size:11px;color:var(--text-muted)">${escapeHtml(t('categories.' + cat + 'Desc'))}</div>
+    <div class="toggle-row cat-${cat}">
+      <div class="toggle-row-left">
+        <span class="settings-cat-icon" aria-hidden="true">${getCategoryIcon(cat, '', 15)}</span>
+        <div class="toggle-row-copy">
+          <div class="toggle-row-title">${escapeHtml(t('categories.' + cat))}</div>
+          <div class="toggle-row-desc">${escapeHtml(t('categories.' + cat + 'Desc'))}</div>
         </div>
       </div>
       <label class="switch">
@@ -93,8 +166,9 @@ export function renderSettings(container, callbacks) {
       (tool) => `
       <span class="tool-pill ${tool.available ? 'is-ok' : 'is-miss'}">
         <span class="tool-dot"></span>
+        ${getItemToolIcon({ ruleId: tool.name, name: tool.name, tags: [tool.name] }, 'tool-badge-xs')}
         <strong class="mono">${escapeHtml(tool.name)}</strong>
-        ${tool.version ? `<span class="mono" style="color:var(--text-muted)">${escapeHtml(tool.version)}</span>` : ''}
+        ${tool.version ? `<span class="tool-pill-ver mono">${escapeHtml(tool.version)}</span>` : ''}
       </span>
     `
     )
@@ -107,11 +181,15 @@ export function renderSettings(container, callbacks) {
       return `
         <div class="disk-widget">
           <div class="disk-widget-row">
-            <span class="disk-widget-name">${escapeHtml(vol.name || vol.mountPoint)} <span class="mono" style="color:var(--text-muted);font-weight:400">(${escapeHtml(vol.mountPoint)})</span></span>
-            <span class="disk-widget-free mono">${pct}%</span>
+            <span class="disk-widget-name">
+              ${renderIcon('hardDrive', '', 13)}
+              <span>${escapeHtml(vol.name || vol.mountPoint)}</span>
+              <span class="disk-mount-sub mono">(${escapeHtml(vol.mountPoint)})</span>
+            </span>
+            <span class="disk-widget-free mono tabular">${pct}%</span>
           </div>
           <div class="disk-bar"><div class="disk-bar-fill" style="width:${pct}%"></div></div>
-          <div class="disk-widget-sub mono">${escapeHtml(t('settings.volumeFree', { avail: formatBytes(vol.availableBytes), total: formatBytes(vol.totalBytes) }))}</div>
+          <div class="disk-widget-sub mono tabular">${escapeHtml(t('settings.volumeFree', { avail: formatBytes(vol.availableBytes), total: formatBytes(vol.totalBytes) }))}</div>
         </div>
       `;
     })
@@ -120,9 +198,11 @@ export function renderSettings(container, callbacks) {
   const noticesHtml = (doctor?.notices || [])
     .map((n) => {
       const localized = formatDoctorNotice(n);
+      const isWarn = n.severity === 'warn';
       return `
-      <div class="banner ${n.severity === 'warn' ? 'banner-warn' : 'banner-info'}" style="padding:10px 12px">
+      <div class="banner ${isWarn ? 'banner-warn' : 'banner-info'} banner-compact">
         <div class="banner-body">
+          <span class="banner-icon" aria-hidden="true">${renderIcon(isWarn ? 'alertTriangle' : 'info', '', 15)}</span>
           <div>
             <p class="banner-title">${escapeHtml(localized.title)}</p>
             <p class="banner-text">${escapeHtml(localized.detail)}</p>
@@ -133,76 +213,142 @@ export function renderSettings(container, callbacks) {
     })
     .join('');
 
+  const activeThemePref = config.theme || 'system';
+  const activeLangPref = config.language || 'auto';
+
   container.innerHTML = `
     <div class="view-container">
       <div class="settings-grid">
-        <!-- Scan Roots -->
-        <section class="card">
+        <!-- Row 1 Left: Scan Roots -->
+        <section class="card settings-bento-card anim-enter">
           <div class="card-header">
-            <div>
-              <h2 class="card-title">${escapeHtml(t('settings.scanRootsTitle'))}</h2>
-              <p class="card-subtitle">${escapeHtml(t('settings.scanRootsDesc'))}</p>
+            <div class="settings-head-left">
+              <span class="settings-section-icon" aria-hidden="true">${renderIcon('folderOpen', '', 16)}</span>
+              <div>
+                <h2 class="card-title">${escapeHtml(t('settings.scanRootsTitle'))}</h2>
+                <p class="card-subtitle">${escapeHtml(t('settings.scanRootsDesc'))}</p>
+              </div>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" data-settings-action="pick-root">
-              ${escapeHtml(t('settings.addFolder'))}
+              ${renderIcon('folder', '', 13)}
+              <span>${escapeHtml(t('settings.addFolder'))}</span>
             </button>
           </div>
-          <div class="path-list">${rootsHtml}</div>
+          <div class="path-list settings-grow-list">${rootsHtml}</div>
           <div class="inline-add-row">
             <input type="text" id="input-add-root" class="input mono" placeholder="${escapeHtml(t('settings.addPathPlaceholder'))}" />
-            <button type="button" class="btn btn-primary btn-sm" data-settings-action="add-root-text">${escapeHtml(t('settings.addBtn'))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-settings-action="add-root-text">${escapeHtml(t('settings.addBtn'))}</button>
           </div>
         </section>
 
-        <!-- Active-Days Threshold -->
-        <section class="card">
+        <!-- Row 1 Right: Custom Gradient Active-Days Range Slider -->
+        <section class="card settings-bento-card anim-enter stagger-1">
           <div class="card-header">
-            <div>
-              <h2 class="card-title">${escapeHtml(t('settings.activeDaysTitle'))}</h2>
-              <p class="card-subtitle">${escapeHtml(t('settings.activeDaysDesc'))}</p>
+            <div class="settings-head-left">
+              <span class="settings-section-icon" aria-hidden="true">${renderIcon('clock', '', 16)}</span>
+              <div>
+                <h2 class="card-title">${escapeHtml(t('settings.activeDaysTitle'))}</h2>
+                <p class="card-subtitle">${escapeHtml(t('settings.activeDaysDesc'))}</p>
+              </div>
             </div>
           </div>
-          <div class="slider-wrap">
+          <div class="slider-wrap settings-slider-body">
             <div class="slider-header">
-              <span style="font-size:12px;color:var(--text-secondary)">1d — 90d</span>
-              <span id="active-days-readout" class="slider-value mono">${escapeHtml(t('settings.activeDaysUnit', { days: config.activeDaysThreshold }))}</span>
+              <span class="slider-range-label tabular">1d — 90d</span>
+              <span id="active-days-readout" class="slider-value tabular">${escapeHtml(t('settings.activeDaysUnit', { days: activeDays }))}</span>
             </div>
-            <input
-              type="range"
-              id="slider-active-days"
-              class="range-slider"
-              min="1"
-              max="90"
-              step="1"
-              value="${Number(config.activeDaysThreshold) || 7}"
-            />
-            <div class="pill-group">
-              ${[3, 7, 14, 30, 60]
-                .map(
-                  (d) => `
-                <button type="button" class="filter-pill ${config.activeDaysThreshold === d ? 'active' : ''}" data-preset-days="${d}">
-                  ${d}d
+            <div class="gradient-slider-box">
+              <input
+                type="range"
+                id="slider-active-days"
+                class="range-slider range-slider-gradient"
+                min="1"
+                max="90"
+                step="1"
+                value="${activeDays}"
+                style="--slider-pct:${sliderPct}%"
+              />
+            </div>
+            <div class="slider-ticks-row" role="group" aria-label="Active days presets">
+              ${ACTIVE_DAYS_TICKS.map(
+                (d) => `
+                <button type="button" class="slider-tick-btn tabular ${activeDays === d ? 'is-active' : ''}" data-preset-days="${d}">
+                  ${escapeHtml(t('settings.daysTickLabel', { days: d }))}
                 </button>
               `
-                )
-                .join('')}
+              ).join('')}
+            </div>
+            <div class="slider-protection-note">
+              <span class="slider-protection-icon" aria-hidden="true">${renderIcon('shieldCheck', '', 14)}</span>
+              <span>${escapeHtml(t('settings.activeDaysFootnote'))}</span>
             </div>
           </div>
         </section>
 
-        <!-- Whitelist Paths & Globs -->
-        <section class="card">
+        <!-- Row 2 Left: Visual Theme Preview Cards & Tactile Language Cards -->
+        <section class="card settings-bento-card anim-enter stagger-2">
           <div class="card-header">
+            <div class="settings-head-left">
+              <span class="settings-section-icon" aria-hidden="true">${renderIcon('sparkles', '', 16)}</span>
+              <div>
+                <h2 class="card-title">${escapeHtml(t('settings.appearanceTitle'))}</h2>
+                <p class="card-subtitle">${escapeHtml(t('settings.appearanceDesc'))}</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="appearance-stack">
             <div>
-              <h2 class="card-title">${escapeHtml(t('settings.whitelistTitle'))}</h2>
-              <p class="card-subtitle">${escapeHtml(t('settings.whitelistDesc'))}</p>
+              <h3 class="plan-section-title">${escapeHtml(t('settings.themeLabel'))}</h3>
+              <div class="theme-cards-grid" role="radiogroup" aria-label="${escapeHtml(t('settings.themeLabel'))}">
+                ${renderThemePreviewCard('dark', activeThemePref, t('settings.themeObsidianTitle'), t('settings.themeObsidianDesc'))}
+                ${renderThemePreviewCard('light', activeThemePref, t('settings.themePorcelainTitle'), t('settings.themePorcelainDesc'))}
+                ${renderThemePreviewCard('system', activeThemePref, t('settings.themeSystemTitle'), t('settings.themeSystemDesc'))}
+              </div>
+            </div>
+
+            <div>
+              <h3 class="plan-section-title">${escapeHtml(t('settings.languageLabel'))}</h3>
+              <div class="lang-cards-grid" role="radiogroup" aria-label="${escapeHtml(t('settings.languageLabel'))}">
+                ${renderLangCard('auto', activeLangPref, t('settings.langAutoShort'), t('settings.langAutoDesc'))}
+                ${renderLangCard('zh-CN', activeLangPref, '简体中文', t('settings.langZhDesc'))}
+                ${renderLangCard('en', activeLangPref, 'English', t('settings.langEnDesc'))}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Row 2 Right: Enabled Scan Categories -->
+        <section class="card settings-bento-card anim-enter stagger-3">
+          <div class="card-header">
+            <div class="settings-head-left">
+              <span class="settings-section-icon" aria-hidden="true">${renderIcon('layers', '', 16)}</span>
+              <div>
+                <h2 class="card-title">${escapeHtml(t('settings.categoriesTitle'))}</h2>
+                <p class="card-subtitle">${escapeHtml(t('settings.categoriesDesc'))}</p>
+              </div>
+            </div>
+          </div>
+          <div class="toggle-list">${catTogglesHtml}</div>
+        </section>
+
+        <!-- Row 3 Full: Protected Whitelist Paths & Globs (Balanced 2-Col Inner Split) -->
+        <section class="card settings-card-full anim-enter stagger-4">
+          <div class="card-header">
+            <div class="settings-head-left">
+              <span class="settings-section-icon" aria-hidden="true">${renderIcon('shieldCheck', '', 16)}</span>
+              <div>
+                <h2 class="card-title">${escapeHtml(t('settings.whitelistTitle'))}</h2>
+                <p class="card-subtitle">${escapeHtml(t('settings.whitelistDesc'))}</p>
+              </div>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" data-settings-action="pick-wl-path">
-              ${escapeHtml(t('settings.addFolder'))}
+              ${renderIcon('folder', '', 13)}
+              <span>${escapeHtml(t('settings.addFolder'))}</span>
             </button>
           </div>
-          <div style="display:flex;flex-direction:column;gap:14px">
-            <div>
+          <div class="whitelist-split-grid">
+            <div class="whitelist-col">
               <h3 class="plan-section-title">${escapeHtml(t('settings.whitelistPaths'))}</h3>
               <div class="path-list">${wlPathsHtml}</div>
               <div class="inline-add-row">
@@ -210,7 +356,7 @@ export function renderSettings(container, callbacks) {
                 <button type="button" class="btn btn-secondary btn-sm" data-settings-action="add-wl-path-text">${escapeHtml(t('settings.addBtn'))}</button>
               </div>
             </div>
-            <div>
+            <div class="whitelist-col">
               <h3 class="plan-section-title">${escapeHtml(t('settings.whitelistGlobs'))}</h3>
               <div class="path-list">${wlGlobsHtml}</div>
               <div class="inline-add-row">
@@ -221,80 +367,47 @@ export function renderSettings(container, callbacks) {
           </div>
         </section>
 
-        <!-- Categories & Appearance -->
-        <section class="card" style="display:flex;flex-direction:column;gap:18px">
-          <div>
-            <div class="card-header" style="margin-bottom:10px">
-              <div>
-                <h2 class="card-title">${escapeHtml(t('settings.categoriesTitle'))}</h2>
-                <p class="card-subtitle">${escapeHtml(t('settings.categoriesDesc'))}</p>
-              </div>
-            </div>
-            <div class="toggle-list">${catTogglesHtml}</div>
-          </div>
-
-          <div style="padding-top:14px;border-top:1px solid var(--border-subtle)">
-            <div class="card-header" style="margin-bottom:10px">
-              <div>
-                <h2 class="card-title">${escapeHtml(t('settings.appearanceTitle'))}</h2>
-                <p class="card-subtitle">${escapeHtml(t('settings.appearanceDesc'))}</p>
-              </div>
-            </div>
-            <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
-              <div>
-                <label for="select-lang" style="display:block;font-size:11.5px;color:var(--text-secondary);margin-bottom:5px">${escapeHtml(t('settings.languageLabel'))}</label>
-                <select id="select-lang" class="select" style="width:100%">
-                  <option value="auto" ${config.language === 'auto' ? 'selected' : ''}>${escapeHtml(t('settings.langAuto'))}</option>
-                  <option value="zh-CN" ${config.language === 'zh-CN' ? 'selected' : ''}>简体中文</option>
-                  <option value="en" ${config.language === 'en' ? 'selected' : ''}>English</option>
-                </select>
-              </div>
-              <div>
-                <label for="select-theme" style="display:block;font-size:11.5px;color:var(--text-secondary);margin-bottom:5px">${escapeHtml(t('settings.themeLabel'))}</label>
-                <select id="select-theme" class="select" style="width:100%">
-                  <option value="system" ${config.theme === 'system' ? 'selected' : ''}>${escapeHtml(t('settings.themeSystem'))}</option>
-                  <option value="dark" ${config.theme === 'dark' ? 'selected' : ''}>${escapeHtml(t('settings.themeDark'))}</option>
-                  <option value="light" ${config.theme === 'light' ? 'selected' : ''}>${escapeHtml(t('settings.themeLight'))}</option>
-                </select>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- System Doctor Diagnostics Card -->
-        <section class="card settings-card-full">
+        <!-- Row 4 Full: System Doctor Diagnostics Card -->
+        <section class="card settings-card-full anim-enter stagger-5">
           <div class="card-header">
-            <div>
-              <h2 class="card-title">${escapeHtml(t('settings.doctorTitle'))}</h2>
-              <p class="card-subtitle">${escapeHtml(t('settings.doctorDesc'))}</p>
+            <div class="settings-head-left">
+              <span class="settings-section-icon" aria-hidden="true">${renderIcon('activity', '', 16)}</span>
+              <div>
+                <h2 class="card-title">${escapeHtml(t('settings.doctorTitle'))}</h2>
+                <p class="card-subtitle">${escapeHtml(t('settings.doctorDesc'))}</p>
+              </div>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" data-settings-action="refresh-doctor">
-              ${escapeHtml(t('settings.refreshDoctor'))}
+              ${renderIcon('refresh', '', 13)}
+              <span>${escapeHtml(t('settings.refreshDoctor'))}</span>
             </button>
           </div>
 
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-bottom:14px">
+          <div class="doctor-summary-grid">
             <div class="disk-widget">
               <div class="disk-widget-row">
-                <span class="disk-widget-name">${escapeHtml(t('settings.osPlatform'))}</span>
-                <span class="mono" style="color:var(--accent);font-weight:600">${escapeHtml(doctor ? `${doctor.os} / ${doctor.arch}` : '—')}</span>
+                <span class="disk-widget-name">
+                  ${renderIcon('cpu', '', 13)}
+                  <span>${escapeHtml(t('settings.osPlatform'))}</span>
+                </span>
+                <span class="doctor-platform-val mono">${escapeHtml(doctor ? `${doctor.os} / ${doctor.arch}` : '—')}</span>
               </div>
-              <div class="disk-widget-row" style="margin-top:6px;align-items:center">
-                <span style="color:var(--text-secondary)">${escapeHtml(t('settings.fdaStatus'))}</span>
-                <div style="display:flex;align-items:center;gap:6px">${fdaBadge}</div>
+              <div class="disk-widget-row doctor-fda-row">
+                <span class="doctor-fda-label">${escapeHtml(t('settings.fdaStatus'))}</span>
+                <div class="doctor-fda-actions">${fdaBadge}</div>
               </div>
             </div>
             ${volumesHtml}
           </div>
 
-          <div style="margin-bottom:14px">
+          <div class="doctor-tools-section">
             <h3 class="plan-section-title">${escapeHtml(t('settings.cliTools'))}</h3>
-            <div class="tools-grid">${toolsHtml || '<span style="font-size:12px;color:var(--text-muted)">—</span>'}</div>
+            <div class="tools-grid">${toolsHtml || '<span class="settings-empty-note">—</span>'}</div>
           </div>
 
           ${
             noticesHtml
-              ? `<div>
+              ? `<div class="doctor-notices-section">
                   <h3 class="plan-section-title">${escapeHtml(t('settings.noticesTitle'))}</h3>
                   <div class="advisory-stack">${noticesHtml}</div>
                 </div>`
@@ -312,22 +425,14 @@ function bindSettingsEvents(container, callbacks) {
   const slider = container.querySelector('#slider-active-days');
   const readout = container.querySelector('#active-days-readout');
   slider?.addEventListener('input', (e) => {
-    const val = Number(e.target.value);
+    const val = Math.min(90, Math.max(1, Number(e.target.value) || 7));
+    const pct = (((val - 1) / 89) * 100).toFixed(1);
+    e.target.style.setProperty('--slider-pct', `${pct}%`);
     if (readout) readout.textContent = t('settings.activeDaysUnit', { days: val });
   });
   slider?.addEventListener('change', (e) => {
     const val = Math.min(90, Math.max(1, Number(e.target.value) || 7));
     callbacks.updateConfig({ activeDaysThreshold: val });
-  });
-
-  const langSel = container.querySelector('#select-lang');
-  langSel?.addEventListener('change', (e) => {
-    callbacks.changeLanguage(e.target.value);
-  });
-
-  const themeSel = container.querySelector('#select-theme');
-  themeSel?.addEventListener('change', (e) => {
-    callbacks.changeTheme(e.target.value);
   });
 
   container.onchange = (e) => {
@@ -343,6 +448,18 @@ function bindSettingsEvents(container, callbacks) {
   };
 
   container.onclick = async (e) => {
+    const themeCard = e.target.closest('[data-select-theme]');
+    if (themeCard) {
+      callbacks.changeTheme(themeCard.getAttribute('data-select-theme'));
+      return;
+    }
+
+    const langCard = e.target.closest('[data-select-lang]');
+    if (langCard) {
+      callbacks.changeLanguage(langCard.getAttribute('data-select-lang'));
+      return;
+    }
+
     const presetBtn = e.target.closest('[data-preset-days]');
     if (presetBtn) {
       const days = Number(presetBtn.getAttribute('data-preset-days'));
@@ -423,7 +540,7 @@ function bindSettingsEvents(container, callbacks) {
 }
 
 // ============================================================================
-// 2. HISTORY & UNDO VIEW
+// 2. HISTORY VERTICAL TIMELINE & LIFETIME SAVINGS HERO VIEW
 // ============================================================================
 function historyStatusBadge(status) {
   const s = String(status || '').toLowerCase();
@@ -435,17 +552,107 @@ function historyStatusBadge(status) {
   return { cls: 'risk-highRiskExternal', label: t('history.statusFailed') };
 }
 
+function resolveRunModeBadge(entries) {
+  const kinds = new Set();
+  for (const e of entries || []) {
+    const act = String(e.action || e.status || '').toLowerCase();
+    if (act.includes('permanent') || act === 'deleted') kinds.add('permanent');
+    else if (act.includes('cli') || act === 'delegated') kinds.add('cli');
+    else kinds.add('trash');
+  }
+  if (kinds.size > 1) return { cls: 'chip-neutral', icon: 'layers', label: t('history.modeMixedBadge') };
+  if (kinds.has('permanent')) return { cls: 'risk-highRiskExternal', icon: 'alertTriangle', label: t('history.modePermanentBadge') };
+  if (kinds.has('cli')) return { cls: 'chip-info', icon: 'terminal', label: t('history.modeCliBadge') };
+  return { cls: 'risk-safeRebuildable', icon: 'trash', label: t('history.modeTrashBadge') };
+}
+
+function renderLifetimeSavingsHero(savingsStats, history) {
+  const stats = savingsStats || {
+    totalFreedBytes: (history || []).reduce((acc, e) => acc + (e.freedBytes || 0), 0),
+    totalRuns: new Set((history || []).map((e) => e.runId)).size,
+    totalItemsCleaned: (history || []).length,
+    byCategory: { agentData: 0, projectBuilds: 0, toolCaches: 0, modelsDocker: 0 }
+  };
+
+  const split = splitFormattedBytes(stats.totalFreedBytes || 0, 2);
+  const byCat = stats.byCategory || {};
+  const catSum = Math.max(
+    1,
+    CATEGORY_ORDER.reduce((acc, cat) => acc + (byCat[cat] || 0), 0)
+  );
+  const hasCatBreakdown = CATEGORY_ORDER.some((cat) => (byCat[cat] || 0) > 0);
+
+  const barSegs = CATEGORY_ORDER.map((cat) => {
+    const val = byCat[cat] || 0;
+    if (val <= 0) return '';
+    const pct = (val / catSum) * 100;
+    return `<div class="history-cat-seg cat-${cat}" style="width:${pct.toFixed(2)}%" title="${escapeHtml(`${t('categories.' + cat)}: ${formatBytes(val, 1)}`)}"></div>`;
+  }).join('');
+
+  const catLegend = CATEGORY_ORDER.map((cat) => {
+    const val = byCat[cat] || 0;
+    return `
+      <span class="history-cat-legend-item cat-${cat}">
+        <span class="cat-dot"></span>
+        <span>${escapeHtml(t(`categories.${cat}`))}</span>
+        <strong class="mono tabular">${escapeHtml(formatBytes(val, 1))}</strong>
+      </span>
+    `;
+  }).join('');
+
+  return `
+    <section class="hero-card history-hero-card anim-enter">
+      <div class="history-hero-top">
+        <div class="history-hero-primary">
+          <div class="hero-kicker">
+            ${renderIcon('sparkles', '', 13)}
+            <span>${escapeHtml(t('history.lifetimeHeroTitle'))}</span>
+          </div>
+          <div class="hero-value tabular">
+            <span>${escapeHtml(split.value)}</span><span class="hero-value-unit">${escapeHtml(split.unit)}</span>
+          </div>
+        </div>
+
+        <div class="history-hero-kpis">
+          <div class="history-kpi-box">
+            <span class="history-kpi-label">${escapeHtml(t('history.lifetimeTotalRuns'))}</span>
+            <span class="history-kpi-val mono tabular">${escapeHtml(formatCount(stats.totalRuns || 0))}</span>
+          </div>
+          <div class="history-kpi-box">
+            <span class="history-kpi-label">${escapeHtml(t('history.lifetimeItemsCleaned'))}</span>
+            <span class="history-kpi-val mono tabular">${escapeHtml(formatCount(stats.totalItemsCleaned || 0))}</span>
+          </div>
+        </div>
+      </div>
+
+      ${
+        hasCatBreakdown
+          ? `<div class="history-cat-breakdown">
+              <div class="history-cat-bar-label">${escapeHtml(t('history.lifetimeByCategory'))}</div>
+              <div class="history-cat-bar">${barSegs}</div>
+              <div class="history-cat-legend">${catLegend}</div>
+            </div>`
+          : ''
+      }
+    </section>
+  `;
+}
+
 export function renderHistory(container, callbacks) {
-  const { history } = getState();
+  const { history, savingsStats } = getState();
 
   const headerHtml = `
-    <div class="card-header" style="margin-bottom:0">
-      <div>
-        <h2 class="card-title">${escapeHtml(t('history.title'))}</h2>
-        <p class="card-subtitle">${escapeHtml(t('history.subtitle'))}</p>
+    <div class="card-header history-page-header">
+      <div class="settings-head-left">
+        <span class="settings-section-icon" aria-hidden="true">${renderIcon('history', '', 16)}</span>
+        <div>
+          <h2 class="card-title">${escapeHtml(t('history.title'))}</h2>
+          <p class="card-subtitle">${escapeHtml(t('history.subtitle'))}</p>
+        </div>
       </div>
       <button type="button" class="btn btn-secondary btn-sm" data-history-action="refresh">
-        ${escapeHtml(t('history.refresh'))}
+        ${renderIcon('refresh', '', 13)}
+        <span>${escapeHtml(t('history.refresh'))}</span>
       </button>
     </div>
   `;
@@ -454,12 +661,9 @@ export function renderHistory(container, callbacks) {
     container.innerHTML = `
       <div class="view-container">
         ${headerHtml}
-        <div class="empty-state">
-          <div class="empty-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 12a9 9 0 1 0 2.6-6.4L3 8" /><polyline points="3 3 3 8 8 8" /><polyline points="12 7 12 12 15 14" />
-            </svg>
-          </div>
+        ${renderLifetimeSavingsHero(savingsStats, [])}
+        <div class="empty-state anim-enter">
+          <div class="empty-icon" aria-hidden="true">${renderIcon('history', '', 24)}</div>
           <h3 class="empty-title">${escapeHtml(t('history.emptyTitle'))}</h3>
           <p class="empty-desc">${escapeHtml(t('history.emptyDesc'))}</p>
         </div>
@@ -492,54 +696,79 @@ export function renderHistory(container, callbacks) {
     }
   }
 
-  const runCardsHtml = Array.from(groups.values())
-    .map((g) => {
+  const timelineItemsHtml = Array.from(groups.values())
+    .map((g, idx) => {
+      const modeBadge = resolveRunModeBadge(g.entries);
+      const isCollapsed = collapsedHistoryRuns.has(g.runId);
       const entryRows = g.entries
         .map((e) => {
           const badge = historyStatusBadge(e.status);
           return `
             <div class="run-entry-row">
-              <div style="min-width:0">
-                <div class="mono" style="color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(e.path)}">
-                  ${escapeHtml(middleEllipsis(e.path, 72))}
-                </div>
-                <div style="font-size:11px;color:var(--text-muted)">
-                  ${escapeHtml(e.ruleId || e.action || '')}
-                  ${e.trashedLocation ? ` · Trash: <span class="mono">${escapeHtml(middleEllipsis(e.trashedLocation, 44))}</span>` : ''}
-                  ${e.error ? ` · <span style="color:var(--danger)">${escapeHtml(e.error)}</span>` : ''}
+              <div class="run-entry-left">
+                ${getItemToolIcon({ ruleId: e.ruleId, path: e.path, name: e.path }, 'tool-badge-sm')}
+                <div class="run-entry-copy">
+                  <div class="run-entry-path mono" title="${escapeHtml(e.path)}">
+                    ${escapeHtml(middleEllipsis(e.path, 66))}
+                  </div>
+                  <div class="run-entry-sub">
+                    <span>${escapeHtml(e.ruleId || e.action || '')}</span>
+                    ${e.trashedLocation ? ` · Trash: <span class="mono">${escapeHtml(middleEllipsis(e.trashedLocation, 40))}</span>` : ''}
+                    ${e.error ? ` · <span class="run-entry-error">${escapeHtml(e.error)}</span>` : ''}
+                  </div>
                 </div>
               </div>
               <span class="chip ${badge.cls}">${escapeHtml(badge.label)}</span>
-              <span class="mono" style="font-weight:600;color:var(--text-primary)">${escapeHtml(formatBytes(e.freedBytes || 0))}</span>
-              <span style="color:var(--text-muted);white-space:nowrap">${escapeHtml(formatDateTime(e.timestamp))}</span>
+              <span class="run-entry-bytes mono tabular">${escapeHtml(formatBytes(e.freedBytes || 0))}</span>
+              <span class="run-entry-time tabular">${escapeHtml(formatDateTime(e.timestamp))}</span>
             </div>
           `;
         })
         .join('');
 
       return `
-        <article class="run-card">
-          <div class="run-card-head">
-            <div class="run-card-meta">
-              <strong class="mono" style="font-size:13px">${escapeHtml(t('history.runId'))} ${escapeHtml(g.runId)}</strong>
-              <span class="chip risk-safeRebuildable mono">${escapeHtml(t('history.freedLabel', { size: formatBytes(g.totalFreed) }))}</span>
-              <span class="chip chip-neutral">${escapeHtml(t('history.entriesCount', { count: g.entries.length }))}</span>
-              <span style="font-size:12px;color:var(--text-muted)" title="${escapeHtml(formatDateTime(g.timestamp))}">
-                ${escapeHtml(formatRelativeTime(g.timestamp))}
-              </span>
-            </div>
-            <div>
-              ${
-                g.hasRestorable
-                  ? `<button type="button" class="btn btn-secondary btn-sm" data-undo-run="${escapeHtml(g.runId)}">
-                      ${escapeHtml(t('history.undoRun'))}
-                    </button>`
-                  : ''
-              }
-            </div>
+        <div class="timeline-node anim-enter stagger-${Math.min(idx + 1, 6)}">
+          <div class="timeline-rail" aria-hidden="true">
+            <span class="timeline-dot ${g.hasRestorable ? 'is-restorable' : ''}"></span>
+            <span class="timeline-line"></span>
           </div>
-          <div class="run-entries">${entryRows}</div>
-        </article>
+          <article class="run-card timeline-run-card">
+            <div class="run-card-head">
+              <div class="run-card-meta">
+                <strong class="run-card-id mono">${escapeHtml(t('history.runId'))} ${escapeHtml(g.runId)}</strong>
+                <span class="chip ${modeBadge.cls}">
+                  ${renderIcon(modeBadge.icon, '', 11)}
+                  <span>${escapeHtml(modeBadge.label)}</span>
+                </span>
+                <span class="chip risk-safeRebuildable mono tabular">${escapeHtml(t('history.freedLabel', { size: formatBytes(g.totalFreed) }))}</span>
+                <span class="chip chip-neutral tabular">${escapeHtml(t('history.entriesCount', { count: g.entries.length }))}</span>
+                <span class="run-card-time" title="${escapeHtml(formatDateTime(g.timestamp))}">
+                  ${escapeHtml(formatRelativeTime(g.timestamp))} · ${escapeHtml(formatDateTime(g.timestamp))}
+                </span>
+              </div>
+              <div class="run-card-actions">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  data-toggle-run="${escapeHtml(g.runId)}"
+                  aria-expanded="${isCollapsed ? 'false' : 'true'}"
+                >
+                  ${renderIcon(isCollapsed ? 'chevronRight' : 'chevronDown', '', 12)}
+                  <span>${escapeHtml(isCollapsed ? t('history.expandEntries', { count: g.entries.length }) : t('history.collapseEntries'))}</span>
+                </button>
+                ${
+                  g.hasRestorable
+                    ? `<button type="button" class="btn btn-secondary btn-sm" data-undo-run="${escapeHtml(g.runId)}">
+                        ${renderIcon('undo', '', 13)}
+                        <span>${escapeHtml(t('history.undoRun'))}</span>
+                      </button>`
+                    : ''
+                }
+              </div>
+            </div>
+            ${isCollapsed ? '' : `<div class="run-entries">${entryRows}</div>`}
+          </article>
+        </div>
       `;
     })
     .join('');
@@ -547,13 +776,22 @@ export function renderHistory(container, callbacks) {
   container.innerHTML = `
     <div class="view-container">
       ${headerHtml}
-      <div style="display:flex;flex-direction:column;gap:14px">${runCardsHtml}</div>
+      ${renderLifetimeSavingsHero(savingsStats, history)}
+      <div class="history-timeline">${timelineItemsHtml}</div>
     </div>
   `;
 
   container.onclick = (e) => {
     if (e.target.closest('[data-history-action="refresh"]')) {
       callbacks.refreshHistory();
+      return;
+    }
+    const toggleBtn = e.target.closest('[data-toggle-run]');
+    if (toggleBtn) {
+      const runId = toggleBtn.getAttribute('data-toggle-run');
+      if (collapsedHistoryRuns.has(runId)) collapsedHistoryRuns.delete(runId);
+      else collapsedHistoryRuns.add(runId);
+      renderHistory(container, callbacks);
       return;
     }
     const undoBtn = e.target.closest('[data-undo-run]');

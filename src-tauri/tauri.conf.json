@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AgentSweep",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "dev.agentsweep.app",
   "build": {
     "beforeDevCommand": "",
@@ -19,7 +19,9 @@
         "minWidth": 900,
         "minHeight": 620,
         "resizable": true,
-        "center": true
+        "center": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {

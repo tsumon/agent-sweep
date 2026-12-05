@@ -1,12 +1,15 @@
 //! Stage 7b append-only JSONL Audit & Undo Journal (`journal.jsonl`) with automatic
 //! 90-day / 20 MB rotation and OS Trash restoration support.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use cleaner_core::{AppConfig, AuditEntry, CoreError, CoreResult, UndoReport};
+use cleaner_core::{
+    AppConfig, AuditEntry, Category, CoreError, CoreResult, DailySavingsPoint, SavingsStats,
+    UndoReport,
+};
 use jiff::Timestamp;
 
 /// Default JSONL audit journal filename stored under `ProjectDirs::data_local_dir()`.
@@ -87,35 +90,173 @@ impl AuditJournal {
         Ok(())
     }
 
-    /// Reads every parseable raw `AuditEntry` in chronological order (including `"started"`
-    /// intent records). Corrupted/truncated lines are logged and skipped for crash resilience.
+    /// Reads every parseable raw `AuditEntry` from the active journal in chronological order
+    /// (including `"started"` intent records). Corrupted/truncated lines are logged and skipped
+    /// for crash resilience.
     pub fn read_raw_entries(&self) -> CoreResult<Vec<AuditEntry>> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
+        read_entries_from_file(&self.path)
+    }
+
+    /// Computes cumulative lifetime savings telemetry across the active `journal.jsonl` PLUS
+    /// any sibling rotated `journal.*.jsonl` archives in the same parent directory.
+    ///
+    /// - Counts terminal cleaned outcomes (`"trashed"`, `"deleted"`, `"delegated"`),
+    ///   deduplicating duplicate terminal records for the same `(run_id, path)`.
+    /// - Nets out `"restored"` undo entries by matching `(run_id, path)` (or subtracting
+    ///   non-zero `freed_bytes` clamped at `0` when the original entry was already pruned)
+    ///   so restored items never inflate lifetime savings or run counts.
+    /// - Uses persisted `entry.category` when present and falls back to
+    ///   [`infer_category_from_rule_id`] for legacy journal entries.
+    pub fn compute_savings_stats(&self) -> CoreResult<SavingsStats> {
+        let mut all_entries = Vec::new();
+        for archive_path in self.archive_paths() {
+            all_entries.extend(read_entries_from_file(&archive_path)?);
         }
-        let file = fs::File::open(&self.path).map_err(|e| CoreError::io(&self.path, e))?;
-        let reader = BufReader::new(file);
-        let mut entries = Vec::new();
-        for (line_idx, line_res) in reader.lines().enumerate() {
-            let line = match line_res {
-                Ok(l) => l,
-                Err(err) => {
-                    tracing::warn!(line = line_idx + 1, error = %err, "Skipping unreadable journal line");
+        all_entries.extend(read_entries_from_file(&self.path)?);
+
+        let mut cleaned_by_key: HashMap<(String, String), usize> = HashMap::new();
+        let mut cleaned_records: Vec<Option<AuditEntry>> = Vec::new();
+        let mut restore_entries: Vec<AuditEntry> = Vec::new();
+
+        for entry in all_entries {
+            if is_cleaned_status(&entry.status) {
+                if !entry.run_id.is_empty() && !entry.path.is_empty() {
+                    let key = (entry.run_id.clone(), entry.path.clone());
+                    if let Some(&idx) = cleaned_by_key.get(&key) {
+                        cleaned_records[idx] = Some(entry);
+                    } else {
+                        let idx = cleaned_records.len();
+                        cleaned_by_key.insert(key, idx);
+                        cleaned_records.push(Some(entry));
+                    }
+                } else {
+                    cleaned_records.push(Some(entry));
+                }
+            } else if entry.status.eq_ignore_ascii_case("restored") {
+                restore_entries.push(entry);
+            }
+        }
+
+        let mut restored_keys: HashSet<(String, String)> = HashSet::new();
+        let mut unmatched_restores: Vec<AuditEntry> = Vec::new();
+
+        for restore in restore_entries {
+            if !restore.run_id.is_empty() && !restore.path.is_empty() {
+                let key = (restore.run_id.clone(), restore.path.clone());
+                if let Some(idx) = cleaned_by_key.remove(&key) {
+                    cleaned_records[idx] = None;
+                    restored_keys.insert(key);
                     continue;
                 }
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+                if !restored_keys.insert(key) {
+                    continue;
+                }
             }
-            match serde_json::from_str::<AuditEntry>(trimmed) {
-                Ok(entry) => entries.push(entry),
-                Err(err) => {
-                    tracing::warn!(line = line_idx + 1, error = %err, "Skipping malformed journal JSONL entry");
+            if restore.freed_bytes > 0 {
+                unmatched_restores.push(restore);
+            }
+        }
+
+        let mut stats = SavingsStats::empty_with_categories();
+        let mut distinct_runs: HashSet<String> = HashSet::new();
+        let mut daily_map: BTreeMap<String, (u64, HashSet<String>)> = BTreeMap::new();
+
+        for entry in cleaned_records.into_iter().flatten() {
+            let category = entry
+                .category
+                .unwrap_or_else(|| infer_category_from_rule_id(&entry.rule_id));
+
+            stats.total_freed_bytes = stats.total_freed_bytes.saturating_add(entry.freed_bytes);
+            stats.total_items_cleaned += 1;
+            let cat_slot = stats.by_category.entry(category).or_insert(0);
+            *cat_slot = cat_slot.saturating_add(entry.freed_bytes);
+
+            if !entry.run_id.is_empty() {
+                distinct_runs.insert(entry.run_id.clone());
+            }
+
+            if let Some(day) = extract_iso_date(&entry.timestamp) {
+                let slot = daily_map.entry(day).or_insert_with(|| (0, HashSet::new()));
+                slot.0 = slot.0.saturating_add(entry.freed_bytes);
+                if !entry.run_id.is_empty() {
+                    slot.1.insert(entry.run_id);
                 }
             }
         }
-        Ok(entries)
+
+        for restore in unmatched_restores {
+            let category = restore
+                .category
+                .unwrap_or_else(|| infer_category_from_rule_id(&restore.rule_id));
+
+            stats.total_freed_bytes = stats.total_freed_bytes.saturating_sub(restore.freed_bytes);
+            if let Some(cat_slot) = stats.by_category.get_mut(&category) {
+                *cat_slot = cat_slot.saturating_sub(restore.freed_bytes);
+            }
+            if let Some(day) = extract_iso_date(&restore.timestamp)
+                && let Some(slot) = daily_map.get_mut(&day)
+            {
+                slot.0 = slot.0.saturating_sub(restore.freed_bytes);
+            }
+        }
+
+        stats.total_runs = distinct_runs.len();
+        stats.daily_series = daily_map
+            .into_iter()
+            .map(|(date, (freed_bytes, runs))| DailySavingsPoint {
+                date,
+                freed_bytes,
+                run_count: runs.len(),
+            })
+            .collect();
+
+        Ok(stats)
+    }
+
+    /// Discovers sibling rotated archive files (`{stem}.*.{ext}`) in the same directory as the
+    /// active journal, sorted chronologically oldest-first.
+    fn archive_paths(&self) -> Vec<PathBuf> {
+        let Some(parent) = self.path.parent() else {
+            return Vec::new();
+        };
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("journal");
+        let ext = self
+            .path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("jsonl");
+
+        let prefix = format!("{stem}.");
+        let suffix = format!(".{ext}");
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+
+        let mut archives: Vec<PathBuf> = read_dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p != &self.path
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        name.len() > prefix.len() + suffix.len()
+                            && name.starts_with(&prefix)
+                            && name.ends_with(&suffix)
+                    })
+                    && fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+            })
+            .collect();
+
+        archives.sort();
+        archives
     }
 
     /// Reads audit history most-recent-first up to `limit` entries.
@@ -306,6 +447,7 @@ impl AuditJournal {
                         action: "undo".to_string(),
                         path: entry.path.clone(),
                         rule_id: entry.rule_id.clone(),
+                        category: entry.category,
                         freed_bytes: 0,
                         status: "restored".to_string(),
                         trashed_location: None,
@@ -414,5 +556,165 @@ impl AuditJournal {
                 let _ = fs::remove_file(old);
             }
         }
+    }
+}
+
+fn read_entries_from_file(path: &Path) -> CoreResult<Vec<AuditEntry>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(CoreError::io(path, err)),
+    };
+    let reader = BufReader::new(file);
+    let mut entries = Vec::new();
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    line = line_idx + 1,
+                    error = %err,
+                    "Skipping unreadable journal line"
+                );
+                continue;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<AuditEntry>(trimmed) {
+            Ok(entry) => entries.push(entry),
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    line = line_idx + 1,
+                    error = %err,
+                    "Skipping malformed journal JSONL entry"
+                );
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn is_cleaned_status(status: &str) -> bool {
+    status.eq_ignore_ascii_case("trashed")
+        || status.eq_ignore_ascii_case("deleted")
+        || status.eq_ignore_ascii_case("delegated")
+}
+
+/// Extracts a validated `YYYY-MM-DD` calendar date prefix from an ISO-8601 / RFC-3339 timestamp.
+fn extract_iso_date(timestamp: &str) -> Option<String> {
+    let trimmed = timestamp.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    if bytes.len() > 10 && !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let month: u8 = trimmed[5..7].parse().ok()?;
+    let day: u8 = trimmed[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(trimmed[0..10].to_string())
+}
+
+/// Infers a canonical [`Category`] from a legacy `AuditEntry::rule_id` prefix when
+/// `entry.category` is `None`.
+pub fn infer_category_from_rule_id(rule_id: &str) -> Category {
+    let lower = rule_id.trim().to_ascii_lowercase();
+    let head = lower.split('.').next().unwrap_or("");
+
+    if matches!(
+        head,
+        "agent"
+            | "agents"
+            | "antigravity"
+            | "claude"
+            | "cursor"
+            | "windsurf"
+            | "codex"
+            | "opencode"
+            | "cline"
+            | "roo"
+            | "zed"
+            | "aider"
+            | "copilot"
+            | "goose"
+            | "kiro"
+            | "trae"
+            | "vscode"
+            | "jetbrains"
+            | "gemini"
+            | "gemini_cli"
+            | "codeium"
+    ) || head.starts_with("roo-")
+        || head.starts_with("roo_")
+        || head.starts_with("claude-")
+        || head.starts_with("claude_")
+        || head.starts_with("gemini-")
+        || head.starts_with("gemini_")
+    {
+        Category::AgentData
+    } else if matches!(
+        head,
+        "project"
+            | "projects"
+            | "build"
+            | "builds"
+            | "xcode"
+            | "gradle"
+            | "maven"
+            | "go"
+            | "git"
+            | "cocoapods"
+            | "carthage"
+            | "android"
+            | "rustup"
+            | "cargo"
+            | "rust"
+            | "swift"
+            | "cmake"
+            | "zig"
+            | "dart"
+    ) {
+        Category::ProjectBuilds
+    } else if matches!(
+        head,
+        "model"
+            | "models"
+            | "docker"
+            | "ollama"
+            | "hf"
+            | "huggingface"
+            | "lmstudio"
+            | "llama"
+            | "llamacpp"
+            | "vllm"
+            | "vm"
+            | "torch"
+            | "pytorch"
+            | "triton"
+            | "colima"
+            | "orbstack"
+    ) || head.starts_with("llama")
+    {
+        Category::ModelsDocker
+    } else {
+        // Covers `cache.*`, `browser.*`, `pkg.*`, `mcp.*`, and any unknown legacy rule prefix.
+        Category::ToolCaches
     }
 }

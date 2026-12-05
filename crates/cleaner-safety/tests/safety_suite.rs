@@ -17,9 +17,10 @@ use cleaner_core::{
 };
 use cleaner_safety::{
     AuditJournal, CliGitInspector, DefaultSafetyEvaluator, GitInspector, GitWorktreeStatus,
-    MS_PER_DAY, MS_PER_MINUTE, MockProcessInspector, PlanBuilder, PlanExecutor,
-    RecycleBinPreflight, RunningProcess, evaluate_recycle_bin_limits, is_protected_credential_name,
-    run_doctor_with_provider, validate_delegated_cli,
+    MS_PER_DAY, MS_PER_MINUTE, MockProcessInspector, PlanBuilder, PlanExecutor, ProcessInspector,
+    RecycleBinPreflight, RunningProcess, SAFETY_STAGE_KEYS, evaluate_recycle_bin_limits,
+    infer_category_from_rule_id, is_protected_credential_name, run_doctor_with_provider,
+    validate_delegated_cli,
 };
 #[allow(deprecated)]
 use filetime::{FileTime, set_file_mtime};
@@ -1614,6 +1615,7 @@ fn audit_journal_append_read_rotation_and_undo_guidance() {
         action: "trash".to_string(),
         path: "/tmp/example/node_modules".to_string(),
         rule_id: "build.nm".to_string(),
+        category: None,
         freed_bytes: 1024,
         status: "trashed".to_string(),
         trashed_location: None,
@@ -1628,6 +1630,7 @@ fn audit_journal_append_read_rotation_and_undo_guidance() {
         action: "trash".to_string(),
         path: "/tmp/example/target".to_string(),
         rule_id: "build.cargo".to_string(),
+        category: None,
         freed_bytes: 2048,
         status: "trashed".to_string(),
         trashed_location: None,
@@ -1660,6 +1663,7 @@ fn audit_journal_append_read_rotation_and_undo_guidance() {
             action: "trash".to_string(),
             path: "/tmp/ancient".to_string(),
             rule_id: "old".to_string(),
+            category: None,
             freed_bytes: 100,
             status: "trashed".to_string(),
             trashed_location: None,
@@ -1673,6 +1677,7 @@ fn audit_journal_append_read_rotation_and_undo_guidance() {
             action: "trash".to_string(),
             path: "/tmp/recent".to_string(),
             rule_id: "new".to_string(),
+            category: None,
             freed_bytes: 200,
             status: "trashed".to_string(),
             trashed_location: None,
@@ -1804,7 +1809,9 @@ fn executor_trash_mode_succeeds_without_confirm_permanent_and_journals_intent_an
     let raw = journal.read_raw_entries().unwrap();
     assert_eq!(raw.len(), 2);
     assert_eq!(raw[0].status, "started");
+    assert_eq!(raw[0].category, Some(Category::ToolCaches));
     assert_eq!(raw[1].status, "trashed");
+    assert_eq!(raw[1].category, Some(Category::ToolCaches));
     assert!(raw[1].trashed_location.is_some());
 }
 
@@ -2258,4 +2265,714 @@ fn doctor_detects_orbstack_group_container_and_colima_diffdisk() {
             .any(|t| t.contains("Colima (colima-work/diffdisk)")),
         "expected Colima named profile diffdisk notice, got: {titles:?}"
     );
+}
+
+// ============================================================================
+// 8. Iteration 3: 7-Stage SafetyStageCheck Breakdown & AuditJournal Savings
+// ============================================================================
+
+struct StaticGitInspector {
+    status: GitWorktreeStatus,
+}
+
+impl GitInspector for StaticGitInspector {
+    fn inspect_worktree(&self, _path: &Path) -> GitWorktreeStatus {
+        self.status.clone()
+    }
+}
+
+fn assert_canonical_7_stages(decision: &SafetyDecision) {
+    assert_eq!(
+        decision.stages.len(),
+        7,
+        "expected all 7 stages, got: {:?}",
+        decision.stages
+    );
+    for (idx, &(expected_stage, expected_key)) in SAFETY_STAGE_KEYS.iter().enumerate() {
+        assert_eq!(decision.stages[idx].stage, expected_stage);
+        assert_eq!(decision.stages[idx].key, expected_key);
+    }
+}
+
+#[test]
+fn evaluator_returns_all_7_stages_in_order_with_exact_keys_and_multi_stage_verdicts() {
+    let (_tmp, provider, mut cfg) = make_isolated_env();
+    let old_ms = FIXED_NOW_MS - 30 * MS_PER_DAY;
+    let recent_ms = FIXED_NOW_MS - 10 * MS_PER_MINUTE;
+
+    let wl_virtual = PathBuf::from("docker://buildx-cache");
+    cfg.whitelist_paths.push(wl_virtual.clone());
+
+    let procs = Arc::new(MockProcessInspector::new(vec![RunningProcess {
+        pid: 6100,
+        name: "Cursor".to_string(),
+        cwd: None,
+        cmdline: vec!["Cursor".to_string()],
+    }]));
+
+    let eval = DefaultSafetyEvaluator::with_dependencies(
+        cfg.clone(),
+        Arc::clone(&provider) as Arc<dyn PathProvider>,
+        fixed_clock(),
+        Arc::clone(&procs) as Arc<dyn ProcessInspector>,
+        Arc::new(CliGitInspector),
+    );
+
+    // 1. Clean allowed target -> all 7 stages pass (`Allow`, empty reason_codes).
+    let clean_dir = provider.cache.join("clean-stage-target");
+    write_file_with_mtime(&clean_dir.join("blob.bin"), b"ok", old_ms);
+    let d_clean = eval.evaluate(
+        &RuleCandidate::new(
+            "cache.clean",
+            "Clean Cache",
+            Category::ToolCaches,
+            RiskTier::SafeRebuildable,
+            &clean_dir,
+            CleanStrategy::Trash,
+        ),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_clean.status, SafetyStatus::Allow);
+    assert_canonical_7_stages(&d_clean);
+    assert!(
+        d_clean
+            .stages
+            .iter()
+            .all(|s| s.status == SafetyStatus::Allow && s.reason_codes.is_empty()),
+        "expected all 7 stages Allow with no reason codes, got: {:?}",
+        d_clean.stages
+    );
+
+    // 2. Standalone AdvisoryOnly target -> overall Warn, Stages 1-6 Allow, Stage 7 Warn (`advisory_only`).
+    let vm_img = provider.cache.join("Docker.raw");
+    write_file_with_mtime(&vm_img, b"sparse", old_ms);
+    let d_adv = eval.evaluate(
+        &RuleCandidate::new(
+            "docker.vm.docker_raw_macos",
+            "Docker.raw",
+            Category::ModelsDocker,
+            RiskTier::HighRiskExternal,
+            &vm_img,
+            CleanStrategy::AdvisoryOnly {
+                guidance_key: "docker_raw_macos".to_string(),
+            },
+        ),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_adv.status, SafetyStatus::Warn);
+    assert_canonical_7_stages(&d_adv);
+    for st in &d_adv.stages[..6] {
+        assert_eq!(st.status, SafetyStatus::Allow);
+        assert!(st.reason_codes.is_empty());
+    }
+    assert_eq!(d_adv.stages[6].status, SafetyStatus::Warn);
+    assert_eq!(d_adv.stages[6].reason_codes, vec!["advisory_only"]);
+
+    // 3. Early-return Stage 2a forbidden OS root -> still returns all 7 stages with Stage 2 Block.
+    let d_forbidden = eval.evaluate(
+        &RuleCandidate::new(
+            "test.forbidden",
+            "System",
+            Category::ToolCaches,
+            RiskTier::SafeRebuildable,
+            PathBuf::from("/System"),
+            CleanStrategy::Trash,
+        ),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_forbidden.status, SafetyStatus::Block);
+    assert_canonical_7_stages(&d_forbidden);
+    assert_eq!(d_forbidden.stages[0].status, SafetyStatus::Allow);
+    assert_eq!(d_forbidden.stages[1].status, SafetyStatus::Block);
+    assert_eq!(
+        d_forbidden.stages[1].reason_codes,
+        vec!["forbidden_system_root"]
+    );
+    assert!(
+        d_forbidden.stages[2..]
+            .iter()
+            .all(|s| s.status == SafetyStatus::Allow)
+    );
+
+    // 4. Early-return Stage 1 path traversal (`..`) -> still returns all 7 stages with Stage 1 Block.
+    let d_traversal = eval.evaluate(
+        &RuleCandidate::new(
+            "test.traversal",
+            "Traversal",
+            Category::ToolCaches,
+            RiskTier::SafeRebuildable,
+            provider.cache.join("..").join("escape"),
+            CleanStrategy::Trash,
+        ),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_traversal.status, SafetyStatus::Block);
+    assert_canonical_7_stages(&d_traversal);
+    assert_eq!(d_traversal.stages[0].status, SafetyStatus::Block);
+    assert_eq!(d_traversal.stages[0].reason_codes, vec!["path_traversal"]);
+    assert!(
+        d_traversal.stages[1..]
+            .iter()
+            .all(|s| s.status == SafetyStatus::Allow)
+    );
+
+    // 5. Virtual target with whitelist + active process -> Stage 3 Block & Stage 6 Block.
+    let d_virtual = eval.evaluate(
+        &RuleCandidate::new(
+            "docker.buildx_cache",
+            "BuildKit",
+            Category::ModelsDocker,
+            RiskTier::SafeRebuildable,
+            &wl_virtual,
+            CleanStrategy::DelegateCli {
+                program: "docker".to_string(),
+                args: vec!["builder".to_string(), "prune".to_string()],
+                preview_cmd: "docker builder prune".to_string(),
+            },
+        )
+        .with_virtual(true)
+        .with_active_processes(["Cursor"]),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_virtual.status, SafetyStatus::Block);
+    assert_canonical_7_stages(&d_virtual);
+    assert_eq!(d_virtual.stages[2].status, SafetyStatus::Block);
+    assert_eq!(d_virtual.stages[2].reason_codes, vec!["whitelisted_path"]);
+    assert_eq!(d_virtual.stages[5].status, SafetyStatus::Block);
+    assert_eq!(d_virtual.stages[5].reason_codes, vec!["active_process"]);
+
+    // 6. Simultaneous multi-stage evaluation (Stage 1 Allow; Stages 2..=6 Block; Stage 7 Warn).
+    let multi_dir = provider.home.join(".cursor").join("worktree-session");
+    write_file_with_mtime(&multi_dir.join(".env"), b"SECRET=1", recent_ms);
+    write_file_with_mtime(&multi_dir.join(".agent-cleaner-ignore"), b"", recent_ms);
+    write_file_with_mtime(&multi_dir.join("state.sqlite"), b"db", recent_ms);
+    write_file_with_mtime(&multi_dir.join("state.sqlite-wal"), b"wal", recent_ms);
+
+    let mock_git = Arc::new(StaticGitInspector {
+        status: GitWorktreeStatus::Unsafe {
+            reasons: vec![
+                cleaner_core::SafetyReason::new("git_dirty_worktree", "Dirty worktree"),
+                cleaner_core::SafetyReason::new("git_unpushed_commits", "Unpushed commits"),
+            ],
+        },
+    });
+    let multi_eval = DefaultSafetyEvaluator::with_dependencies(
+        cfg,
+        Arc::clone(&provider) as Arc<dyn PathProvider>,
+        fixed_clock(),
+        Arc::clone(&procs) as Arc<dyn ProcessInspector>,
+        mock_git,
+    );
+
+    let d_multi = multi_eval.evaluate(
+        &RuleCandidate::new(
+            "agent.codex.worktree",
+            "Multi-Stage Hazard",
+            Category::AgentData,
+            RiskTier::HighRiskExternal,
+            &multi_dir,
+            CleanStrategy::VacuumOffline {
+                guidance_key: "cursor_vscdb".to_string(),
+            },
+        )
+        .with_active_processes(["Cursor"]),
+        &SizeBreakdown::default(),
+        recent_ms,
+    );
+    assert_eq!(d_multi.status, SafetyStatus::Block);
+    assert_canonical_7_stages(&d_multi);
+    assert_eq!(d_multi.stages[0].status, SafetyStatus::Allow);
+    assert_eq!(d_multi.stages[1].status, SafetyStatus::Block);
+    assert_eq!(
+        d_multi.stages[1].reason_codes,
+        vec!["embedded_protected_credential"]
+    );
+    assert_eq!(d_multi.stages[2].status, SafetyStatus::Block);
+    assert_eq!(d_multi.stages[2].reason_codes, vec!["ignore_sentinel"]);
+    assert_eq!(d_multi.stages[3].status, SafetyStatus::Block);
+    assert_eq!(d_multi.stages[3].reason_codes, vec!["live_agent_session"]);
+    assert_eq!(d_multi.stages[4].status, SafetyStatus::Block);
+    assert_eq!(
+        d_multi.stages[4].reason_codes,
+        vec!["git_dirty_worktree", "git_unpushed_commits"]
+    );
+    assert_eq!(d_multi.stages[5].status, SafetyStatus::Block);
+    assert_eq!(
+        d_multi.stages[5].reason_codes,
+        vec!["active_process", "active_sqlite_wal"]
+    );
+    assert_eq!(d_multi.stages[6].status, SafetyStatus::Warn);
+    assert_eq!(d_multi.stages[6].reason_codes, vec!["advisory_only"]);
+
+    // 7. `.git/index.lock` on owning project root routes cleanly to Stage 5 (`git_integrity`).
+    let proj_git = provider.home.join("Projects").join("locked-repo");
+    let proj_nm = proj_git.join("node_modules");
+    write_file_with_mtime(&proj_git.join(".git").join("index.lock"), b"lock", old_ms);
+    write_file_with_mtime(&proj_nm.join("a.js"), b"1", old_ms);
+    let d_idx_lock = eval.evaluate(
+        &RuleCandidate::new(
+            "build.js.node_modules",
+            "node_modules",
+            Category::ProjectBuilds,
+            RiskTier::SafeRebuildable,
+            &proj_nm,
+            CleanStrategy::Trash,
+        )
+        .with_project_root(&proj_git),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_idx_lock.status, SafetyStatus::Block);
+    assert_canonical_7_stages(&d_idx_lock);
+    assert_eq!(d_idx_lock.stages[4].status, SafetyStatus::Block);
+    assert_eq!(d_idx_lock.stages[4].reason_codes, vec!["git_index_lock"]);
+    assert_eq!(d_idx_lock.stages[5].status, SafetyStatus::Allow);
+}
+
+#[test]
+fn journal_compute_savings_stats_aggregates_archives_infers_categories_and_nets_restores() {
+    let tmp = TempDir::new().unwrap();
+    let jpath = tmp.path().join("journal.jsonl");
+    let journal = AuditJournal::from_path(&jpath);
+
+    // 1. Non-existent journal returns zeroed stats pre-seeded with all 4 categories.
+    let empty = journal.compute_savings_stats().unwrap();
+    assert_eq!(empty.total_freed_bytes, 0);
+    assert_eq!(empty.total_runs, 0);
+    assert_eq!(empty.total_items_cleaned, 0);
+    assert_eq!(empty.by_category.len(), 4);
+    assert_eq!(empty.by_category[&Category::AgentData], 0);
+    assert_eq!(empty.by_category[&Category::ProjectBuilds], 0);
+    assert_eq!(empty.by_category[&Category::ToolCaches], 0);
+    assert_eq!(empty.by_category[&Category::ModelsDocker], 0);
+    assert!(empty.daily_series.is_empty());
+
+    // 2. Verify legacy `rule_id` category inference across all documented prefixes.
+    for rule in [
+        "agent.claude.debug",
+        "antigravity.brain",
+        "claude.projects",
+        "cursor.cache",
+        "windsurf.cascade",
+        "codex.worktree",
+        "opencode.db",
+        "cline.tasks",
+        "roo.history",
+        "zed.logs",
+        "aider.tags",
+        "copilot.session",
+        "goose.logs",
+        "kiro.cache",
+        "trae.cache",
+        "vscode.cache",
+        "jetbrains.logs",
+        "gemini.tmp",
+    ] {
+        assert_eq!(
+            infer_category_from_rule_id(rule),
+            Category::AgentData,
+            "rule '{rule}' should infer AgentData"
+        );
+    }
+    for rule in [
+        "project.node_modules",
+        "build.rust.target",
+        "xcode.derived_data",
+        "gradle.cache",
+        "maven.repository",
+        "go.modcache",
+        "git.worktree",
+        "cocoapods.cache",
+        "carthage.build",
+        "android.avd",
+        "rustup.toolchain",
+    ] {
+        assert_eq!(
+            infer_category_from_rule_id(rule),
+            Category::ProjectBuilds,
+            "rule '{rule}' should infer ProjectBuilds"
+        );
+    }
+    for rule in [
+        "cache.npm.cacache",
+        "browser.playwright",
+        "pkg.pnpm.store",
+        "mcp.claude_logs",
+    ] {
+        assert_eq!(
+            infer_category_from_rule_id(rule),
+            Category::ToolCaches,
+            "rule '{rule}' should infer ToolCaches"
+        );
+    }
+    for rule in [
+        "model.llama",
+        "models.huggingface.xet",
+        "docker.buildx_cache",
+        "ollama.model",
+        "hf.hub",
+        "lmstudio.model",
+        "llama.cpp",
+        "llamacpp.gguf",
+        "vllm.cache",
+        "vm.docker_raw",
+        "torch.inductor",
+        "pytorch.cache",
+        "triton.cache",
+    ] {
+        assert_eq!(
+            infer_category_from_rule_id(rule),
+            Category::ModelsDocker,
+            "rule '{rule}' should infer ModelsDocker"
+        );
+    }
+
+    // 3. Write a sibling rotated archive (`journal.1780000000000.jsonl`) AND active `journal.jsonl`
+    //    plus an unrelated sibling file (`other.jsonl`) that MUST be ignored.
+    let archive_path = tmp.path().join("journal.1780000000000.jsonl");
+    let archive_entries = vec![
+        AuditEntry {
+            run_id: "run-day1".to_string(),
+            timestamp: "2026-06-10T09:00:00Z".to_string(),
+            action: "trash".to_string(),
+            path: "/tmp/claude-debug".to_string(),
+            rule_id: "claude.debug".to_string(),
+            category: None, // legacy -> AgentData
+            freed_bytes: 0,
+            status: "started".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+        AuditEntry {
+            run_id: "run-day1".to_string(),
+            timestamp: "2026-06-10T09:00:01Z".to_string(),
+            action: "trash".to_string(),
+            path: "/tmp/claude-debug".to_string(),
+            rule_id: "claude.debug".to_string(),
+            category: None, // legacy -> AgentData
+            freed_bytes: 1_000,
+            status: "trashed".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+        AuditEntry {
+            run_id: "run-day1".to_string(),
+            timestamp: "2026-06-10T09:01:00Z".to_string(),
+            action: "permanent_delete".to_string(),
+            path: "/tmp/xcode-dd".to_string(),
+            rule_id: "xcode.derived_data".to_string(),
+            category: None, // legacy -> ProjectBuilds
+            freed_bytes: 2_000,
+            status: "deleted".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+        AuditEntry {
+            run_id: "run-day1".to_string(),
+            timestamp: "2026-06-10T09:02:00Z".to_string(),
+            action: "trash".to_string(),
+            path: "/tmp/failed-item".to_string(),
+            rule_id: "cache.pip".to_string(),
+            category: Some(Category::ToolCaches),
+            freed_bytes: 9_999,
+            status: "failed".to_string(),
+            trashed_location: None,
+            error: Some("locked".to_string()),
+        },
+        AuditEntry {
+            run_id: "run-undone".to_string(),
+            timestamp: "2026-06-11T10:00:00Z".to_string(),
+            action: "trash".to_string(),
+            path: "/tmp/pip-cache".to_string(),
+            rule_id: "cache.pip".to_string(),
+            category: Some(Category::ToolCaches),
+            freed_bytes: 3_000,
+            status: "trashed".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+        AuditEntry {
+            run_id: "run-partial".to_string(),
+            timestamp: "2026-06-12T12:00:00Z".to_string(),
+            action: "delegate_cli".to_string(),
+            path: "docker://buildx".to_string(),
+            rule_id: "docker.buildx_cache".to_string(),
+            category: None, // legacy -> ModelsDocker
+            freed_bytes: 4_000,
+            status: "delegated".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+        AuditEntry {
+            run_id: "run-partial".to_string(),
+            timestamp: "2026-06-12T12:00:05Z".to_string(),
+            action: "trash".to_string(),
+            path: "/tmp/playwright".to_string(),
+            rule_id: "browser.playwright".to_string(),
+            category: None, // legacy -> ToolCaches (will be restored below)
+            freed_bytes: 5_000,
+            status: "trashed".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+    ];
+    let mut archive_content = String::new();
+    for entry in &archive_entries {
+        archive_content.push_str(&serde_json::to_string(entry).unwrap());
+        archive_content.push('\n');
+    }
+    archive_content.push_str("{corrupted truncated json line\n");
+    fs::write(&archive_path, archive_content).unwrap();
+
+    // Unrelated JSONL in same directory must not pollute savings.
+    fs::write(
+        tmp.path().join("other.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&AuditEntry {
+                run_id: "run-other".to_string(),
+                timestamp: "2026-06-10T00:00:00Z".to_string(),
+                action: "trash".to_string(),
+                path: "/tmp/other".to_string(),
+                rule_id: "cache.other".to_string(),
+                category: Some(Category::ToolCaches),
+                freed_bytes: 999_999,
+                status: "trashed".to_string(),
+                trashed_location: None,
+                error: None,
+            })
+            .unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Active journal entries: restores across archive boundary + dedup + explicit category override.
+    let active_entries = vec![
+        // Real `undo_via_os_limited` shape (`freed_bytes: 0`) cancels `run-undone` from archive!
+        AuditEntry {
+            run_id: "run-undone".to_string(),
+            timestamp: "2026-06-11T11:00:00Z".to_string(),
+            action: "undo".to_string(),
+            path: "/tmp/pip-cache".to_string(),
+            rule_id: "cache.pip".to_string(),
+            category: Some(Category::ToolCaches),
+            freed_bytes: 0,
+            status: "restored".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+        // Partial restore with non-zero `freed_bytes` cancels `/tmp/playwright` without double-subtracting.
+        AuditEntry {
+            run_id: "run-partial".to_string(),
+            timestamp: "2026-06-12T13:00:00Z".to_string(),
+            action: "undo".to_string(),
+            path: "/tmp/playwright".to_string(),
+            rule_id: "browser.playwright".to_string(),
+            category: None,
+            freed_bytes: 5_000,
+            status: "restored".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+        // Duplicate terminal entry for same `(run_id, path)` must deduplicate cleanly.
+        AuditEntry {
+            run_id: "run-partial".to_string(),
+            timestamp: "2026-06-12T12:00:00Z".to_string(),
+            action: "delegate_cli".to_string(),
+            path: "docker://buildx".to_string(),
+            rule_id: "docker.buildx_cache".to_string(),
+            category: None,
+            freed_bytes: 4_000,
+            status: "delegated".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+        // Explicit `category: Some(Category::AgentData)` takes precedence over `cache.*` rule prefix.
+        AuditEntry {
+            run_id: "run-day3".to_string(),
+            timestamp: "2026-06-12T18:30:00Z".to_string(),
+            action: "trash".to_string(),
+            path: "/tmp/agent-override".to_string(),
+            rule_id: "cache.custom".to_string(),
+            category: Some(Category::AgentData),
+            freed_bytes: 600,
+            status: "trashed".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+        AuditEntry {
+            run_id: "run-day4".to_string(),
+            timestamp: "2026-06-14T08:00:00Z".to_string(),
+            action: "permanent_delete".to_string(),
+            path: "/tmp/uv-cache".to_string(),
+            rule_id: "cache.uv".to_string(),
+            category: Some(Category::ToolCaches),
+            freed_bytes: 700,
+            status: "deleted".to_string(),
+            trashed_location: None,
+            error: None,
+        },
+    ];
+    for entry in &active_entries {
+        journal.append(entry).unwrap();
+    }
+
+    let stats = journal.compute_savings_stats().unwrap();
+    assert_eq!(stats.total_freed_bytes, 8_300);
+    assert_eq!(stats.total_items_cleaned, 5);
+    assert_eq!(stats.total_runs, 4);
+    assert_eq!(stats.by_category[&Category::AgentData], 1_600);
+    assert_eq!(stats.by_category[&Category::ProjectBuilds], 2_000);
+    assert_eq!(stats.by_category[&Category::ToolCaches], 700);
+    assert_eq!(stats.by_category[&Category::ModelsDocker], 4_000);
+
+    assert_eq!(stats.daily_series.len(), 3);
+    assert_eq!(stats.daily_series[0].date, "2026-06-10");
+    assert_eq!(stats.daily_series[0].freed_bytes, 3_000);
+    assert_eq!(stats.daily_series[0].run_count, 1);
+
+    assert_eq!(stats.daily_series[1].date, "2026-06-12");
+    assert_eq!(stats.daily_series[1].freed_bytes, 4_600);
+    assert_eq!(stats.daily_series[1].run_count, 2);
+
+    assert_eq!(stats.daily_series[2].date, "2026-06-14");
+    assert_eq!(stats.daily_series[2].freed_bytes, 700);
+    assert_eq!(stats.daily_series[2].run_count, 1);
+
+    // 4. Unmatched `"restored"` entry (e.g. original trashed record lived in a pruned archive)
+    //    subtracts bytes and clamps cleanly at 0 without underflow.
+    let clamp_journal = AuditJournal::from_path(tmp.path().join("clamp.jsonl"));
+    clamp_journal
+        .append(&AuditEntry {
+            run_id: "run-keep".to_string(),
+            timestamp: "2026-06-15T10:00:00Z".to_string(),
+            action: "trash".to_string(),
+            path: "/tmp/small".to_string(),
+            rule_id: "cache.small".to_string(),
+            category: Some(Category::ToolCaches),
+            freed_bytes: 500,
+            status: "trashed".to_string(),
+            trashed_location: None,
+            error: None,
+        })
+        .unwrap();
+    clamp_journal
+        .append(&AuditEntry {
+            run_id: "run-pruned".to_string(),
+            timestamp: "2026-06-15T12:00:00Z".to_string(),
+            action: "undo".to_string(),
+            path: "/tmp/pruned-old".to_string(),
+            rule_id: "cache.pruned".to_string(),
+            category: Some(Category::ToolCaches),
+            freed_bytes: 2_000,
+            status: "restored".to_string(),
+            trashed_location: None,
+            error: None,
+        })
+        .unwrap();
+    let clamped = clamp_journal.compute_savings_stats().unwrap();
+    assert_eq!(clamped.total_freed_bytes, 0);
+    assert_eq!(clamped.by_category[&Category::ToolCaches], 0);
+    assert_eq!(clamped.daily_series[0].freed_bytes, 0);
+}
+
+#[test]
+fn executor_persists_category_to_journal_and_feeds_savings_stats() {
+    let (tmp, provider, cfg) = make_isolated_env();
+    let eval = make_evaluator(
+        cfg.clone(),
+        Arc::clone(&provider),
+        Arc::new(MockProcessInspector::empty()),
+    );
+    let old_ms = FIXED_NOW_MS - 30 * MS_PER_DAY;
+
+    let proj = provider.home.join("Projects").join("stats-proj");
+    let target_dir = proj.join("target");
+    write_file_with_mtime(&proj.join("Cargo.toml"), b"[package]", old_ms);
+    write_file_with_mtime(&target_dir.join("artifact.bin"), &[0xAB; 8192], old_ms);
+    set_mtime_ms(&target_dir, old_ms);
+
+    let agent_logs = provider.home.join(".claude").join("debug").join("old-log");
+    write_file_with_mtime(&agent_logs.join("run.log"), &[0xCD; 4096], old_ms);
+    set_mtime_ms(&agent_logs, old_ms);
+
+    let report = ScanCoordinator::run(
+        vec![
+            RuleCandidate::new(
+                "build.rust.target",
+                "target",
+                Category::ProjectBuilds,
+                RiskTier::SafeRebuildable,
+                &target_dir,
+                CleanStrategy::Trash,
+            )
+            .with_project_root(&proj),
+            RuleCandidate::new(
+                "agent.claude.debug",
+                "Claude Debug",
+                Category::AgentData,
+                RiskTier::SafeRebuildable,
+                &agent_logs,
+                CleanStrategy::Trash,
+            ),
+        ],
+        &ScanOptions::default(),
+        &cfg,
+        provider.as_ref(),
+        eval.as_ref(),
+        &NoopSink,
+        &Arc::new(AtomicBool::new(false)),
+        fixed_clock().as_ref(),
+        &MountGuard::empty(),
+    )
+    .expect("scan");
+
+    assert_eq!(report.items.len(), 2);
+    for item in &report.items {
+        assert_canonical_7_stages(&item.safety);
+    }
+
+    let ids: Vec<String> = report.items.iter().map(|i| i.id.clone()).collect();
+    let plan = PlanBuilder::build_plan_with_clock(
+        &report,
+        &ids,
+        DeleteMode::Permanent,
+        &cfg,
+        eval.as_ref(),
+        fixed_clock().as_ref(),
+    )
+    .expect("build_plan");
+
+    let journal = AuditJournal::from_path(tmp.path().join("exec_stats_journal.jsonl"));
+    let executor = PlanExecutor::with_default_evaluator(eval, journal.clone())
+        .with_paths(provider)
+        .with_clock(fixed_clock());
+
+    let exec = executor.execute_plan(&plan, true).expect("execute_plan");
+    assert_eq!(exec.succeeded_count, 2);
+    assert!(exec.freed_bytes > 0);
+
+    let raw = journal.read_raw_entries().unwrap();
+    assert_eq!(raw.len(), 4);
+    assert!(raw.iter().all(|e| e.category.is_some()));
+
+    let stats = journal.compute_savings_stats().unwrap();
+    assert_eq!(stats.total_freed_bytes, exec.freed_bytes);
+    assert_eq!(stats.total_runs, 1);
+    assert_eq!(stats.total_items_cleaned, 2);
+    assert!(stats.by_category[&Category::ProjectBuilds] > 0);
+    assert!(stats.by_category[&Category::AgentData] > 0);
+    assert_eq!(
+        stats.by_category[&Category::ProjectBuilds] + stats.by_category[&Category::AgentData],
+        exec.freed_bytes
+    );
+    assert_eq!(stats.daily_series.len(), 1);
+    assert_eq!(stats.daily_series[0].date, "2026-06-15");
+    assert_eq!(stats.daily_series[0].freed_bytes, exec.freed_bytes);
+    assert_eq!(stats.daily_series[0].run_count, 1);
 }

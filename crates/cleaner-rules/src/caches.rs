@@ -58,11 +58,18 @@ impl RuleDetector for ToolCacheDetector {
         detect_pnpm(ctx, self.os, &mut out);
         detect_yarn(ctx, self.os, &mut out);
         detect_bun(ctx, &mut out);
+        detect_deno(ctx, self.os, &mut out);
         detect_uv(ctx, self.os, &mut out);
         detect_pip(ctx, self.os, &mut out);
         detect_poetry(ctx, self.os, &mut out);
+        detect_conda_mamba(ctx, self.os, &mut out);
         detect_cargo(ctx, &mut out);
+        detect_compiler_caches(ctx, self.os, &mut out);
+        detect_nuget(ctx, self.os, &mut out);
+        detect_scoop(ctx, self.os, &mut out);
+        detect_electron_caches(ctx, self.os, &mut out);
         detect_homebrew(ctx, self.os, &mut out);
+        detect_temp_dev_leftovers(ctx, &mut out);
         detect_mcp_caches_and_logs(ctx, self.os, &mut out);
 
         // Enforce single-owner canonical deduplication while merging `"mcp"` tags/processes.
@@ -191,6 +198,42 @@ fn detect_browser_caches(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec
                     CleanStrategy::Trash,
                 )
                 .with_tags(["cache", "browser", "selenium"]),
+            );
+        }
+    }
+
+    // Cypress binary cache (`$CYPRESS_CACHE_FOLDER` / OS defaults)
+    let mut cypress_defaults = Vec::new();
+    match os {
+        TargetOs::MacOs => {
+            for base in os_cache_bases(ctx.paths, os) {
+                cypress_defaults.push(base.join("Cypress"));
+            }
+        }
+        TargetOs::Windows => {
+            if let Some(local) = windows_local_appdata_dir(ctx.paths) {
+                cypress_defaults.push(local.join("Cypress").join("Cache"));
+            }
+        }
+        TargetOs::Linux => {
+            if let Some(cache) = xdg_cache_home(ctx.paths) {
+                cypress_defaults.push(cache.join("Cypress"));
+            }
+        }
+    }
+    for dir in resolve_env_or_defaults(ctx.paths, &["CYPRESS_CACHE_FOLDER"], cypress_defaults) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.browser.cypress",
+                    "Cypress downloaded binary cache",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "browser", "cypress"])
+                .with_active_processes(["Cypress", "cypress"]),
             );
         }
     }
@@ -537,6 +580,45 @@ fn detect_bun(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
     }
 }
 
+/// Deno module & compilation cache (`$DENO_DIR` / OS cache defaults).
+fn detect_deno(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+    let mut defaults = Vec::new();
+    match os {
+        TargetOs::MacOs => {
+            for base in os_cache_bases(ctx.paths, os) {
+                defaults.push(base.join("deno"));
+            }
+        }
+        TargetOs::Windows => {
+            if let Some(local) = windows_local_appdata_dir(ctx.paths) {
+                defaults.push(local.join("deno"));
+            }
+        }
+        TargetOs::Linux => {
+            if let Some(cache) = xdg_cache_home(ctx.paths) {
+                defaults.push(cache.join("deno"));
+            }
+        }
+    }
+
+    for dir in resolve_env_or_defaults(ctx.paths, &["DENO_DIR"], defaults) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.deno",
+                    "Deno module & compilation cache",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "package-manager", "deno"])
+                .with_active_processes(["deno"]),
+            );
+        }
+    }
+}
+
 fn uv_cache_roots(ctx: &DiscoveryContext<'_>, os: TargetOs) -> Vec<PathBuf> {
     let mut defaults = Vec::new();
     match os {
@@ -752,6 +834,87 @@ fn detect_poetry(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCan
     }
 }
 
+/// Conda / Mamba repodata cache (`pkgs/cache` ONLY — strictly protects `envs/` and hardlinked `pkgs/*`!).
+fn detect_conda_mamba(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+    let mut candidates = Vec::new();
+
+    if let Some(raw_pkgs) = ctx.paths.env_var("CONDA_PKGS_DIRS") {
+        let sep = if os == TargetOs::Windows { ';' } else { ':' };
+        for part in raw_pkgs.split(sep) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                let p = crate::paths::expand_tilde(trimmed, ctx.paths);
+                candidates.push(p.join("cache"));
+            }
+        }
+    }
+
+    if let Some(mamba_root) = env_path(ctx.paths, "MAMBA_ROOT_PREFIX") {
+        candidates.push(mamba_root.join("pkgs").join("cache"));
+    }
+
+    if let Some(home) = ctx.paths.home_dir() {
+        for dir_name in [
+            "miniconda3",
+            "anaconda3",
+            "miniforge3",
+            "mambaforge",
+            "micromamba",
+            ".conda",
+            ".mamba",
+        ] {
+            candidates.push(home.join(dir_name).join("pkgs").join("cache"));
+        }
+    }
+
+    match os {
+        TargetOs::Windows => {
+            if let Some(local) = windows_local_appdata_dir(ctx.paths) {
+                for dir_name in [
+                    "miniconda3",
+                    "anaconda3",
+                    "miniforge3",
+                    "mamba",
+                    "micromamba",
+                ] {
+                    candidates.push(local.join(dir_name).join("pkgs").join("cache"));
+                }
+            }
+        }
+        TargetOs::MacOs | TargetOs::Linux => {
+            if let Some(data) = xdg_data_home(ctx.paths) {
+                candidates.push(data.join("mamba").join("pkgs").join("cache"));
+            }
+            if let Some(cache) = xdg_cache_home(ctx.paths) {
+                candidates.push(cache.join("conda").join("pkgs").join("cache"));
+            }
+        }
+    }
+
+    for dir in dedup_paths(candidates) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.conda.pkgs_cache",
+                    "Conda / Mamba package index cache (pkgs/cache)",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "package-manager", "python", "conda"])
+                .with_active_processes([
+                    "conda",
+                    "mamba",
+                    "micromamba",
+                    "python",
+                    "python3",
+                ]),
+            );
+        }
+    }
+}
+
 /// Cargo caches (`registry/cache`, `registry/src`, `git/checkouts`, `git/db` ONLY —
 /// NEVER `bin`, `credentials.toml`, `config.toml`).
 fn detect_cargo(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
@@ -802,6 +965,326 @@ fn detect_cargo(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
                     .with_active_processes(["cargo", "rustc", "rust-analyzer"]),
                 );
             }
+        }
+    }
+}
+
+/// Cross-platform compiler caches (`ccache` & `sccache`).
+fn detect_compiler_caches(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+    // ccache (`$CCACHE_DIR` / OS defaults)
+    let mut ccache_defaults = Vec::new();
+    match os {
+        TargetOs::MacOs => {
+            for base in os_cache_bases(ctx.paths, os) {
+                ccache_defaults.push(base.join("ccache"));
+            }
+            if let Some(home) = ctx.paths.home_dir() {
+                ccache_defaults.push(home.join(".ccache"));
+            }
+        }
+        TargetOs::Windows => {
+            if let Some(local) = windows_local_appdata_dir(ctx.paths) {
+                ccache_defaults.push(local.join("ccache"));
+            }
+            if let Some(home) = ctx.paths.home_dir() {
+                ccache_defaults.push(home.join(".ccache"));
+            }
+        }
+        TargetOs::Linux => {
+            if let Some(cache) = xdg_cache_home(ctx.paths) {
+                ccache_defaults.push(cache.join("ccache"));
+            }
+            if let Some(home) = ctx.paths.home_dir() {
+                ccache_defaults.push(home.join(".ccache"));
+            }
+        }
+    }
+    for dir in resolve_env_or_defaults(ctx.paths, &["CCACHE_DIR"], ccache_defaults) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.compiler.ccache",
+                    "ccache C/C++ compiler cache",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "compiler", "ccache"])
+                .with_active_processes(["ccache", "clang", "clang++", "gcc", "g++"]),
+            );
+        }
+    }
+
+    // sccache (`$SCCACHE_DIR` / OS defaults)
+    let mut sccache_defaults = Vec::new();
+    match os {
+        TargetOs::MacOs => {
+            for base in os_cache_bases(ctx.paths, os) {
+                sccache_defaults.push(base.join("Mozilla.sccache"));
+                sccache_defaults.push(base.join("sccache"));
+            }
+        }
+        TargetOs::Windows => {
+            if let Some(local) = windows_local_appdata_dir(ctx.paths) {
+                sccache_defaults.push(local.join("Mozilla").join("sccache").join("cache"));
+                sccache_defaults.push(local.join("sccache"));
+            }
+        }
+        TargetOs::Linux => {
+            if let Some(cache) = xdg_cache_home(ctx.paths) {
+                sccache_defaults.push(cache.join("sccache"));
+            }
+        }
+    }
+    for dir in resolve_env_or_defaults(ctx.paths, &["SCCACHE_DIR"], sccache_defaults) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.compiler.sccache",
+                    "sccache compiler cache",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "compiler", "sccache", "rust"])
+                .with_active_processes(["sccache", "cargo", "rustc"]),
+            );
+        }
+    }
+}
+
+/// NuGet global packages (`~/.nuget/packages`) and HTTP v3 cache (`%LOCALAPPDATA%\NuGet\v3-cache`).
+/// Strictly protects `NuGet.Config` feed credentials.
+fn detect_nuget(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+    let procs = ["dotnet", "msbuild", "nuget", "rider"];
+
+    let pkg_defaults = ctx
+        .paths
+        .home_dir()
+        .map(|h| vec![h.join(".nuget").join("packages")])
+        .unwrap_or_default();
+    for dir in resolve_env_or_defaults(ctx.paths, &["NUGET_PACKAGES"], pkg_defaults) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.nuget.packages",
+                    "NuGet global packages cache",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "package-manager", "dotnet", "nuget"])
+                .with_active_processes(procs),
+            );
+        }
+    }
+
+    let mut http_defaults = Vec::new();
+    match os {
+        TargetOs::Windows => {
+            if let Some(local) = windows_local_appdata_dir(ctx.paths) {
+                http_defaults.push(local.join("NuGet").join("v3-cache"));
+            }
+        }
+        TargetOs::MacOs | TargetOs::Linux => {
+            if let Some(data) = xdg_data_home(ctx.paths) {
+                http_defaults.push(data.join("NuGet").join("v3-cache"));
+            }
+            if let Some(home) = ctx.paths.home_dir() {
+                http_defaults.push(
+                    home.join(".local")
+                        .join("share")
+                        .join("NuGet")
+                        .join("v3-cache"),
+                );
+            }
+        }
+    }
+    for dir in resolve_env_or_defaults(ctx.paths, &["NUGET_HTTP_CACHE_PATH"], http_defaults) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.nuget.http_cache",
+                    "NuGet HTTP v3 cache",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "package-manager", "dotnet", "nuget"])
+                .with_active_processes(procs),
+            );
+        }
+    }
+}
+
+/// Windows Scoop installer archive cache (`~/scoop/cache` ONLY — protects `apps/` and `persist/`).
+fn detect_scoop(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+    if os != TargetOs::Windows {
+        return;
+    }
+
+    let mut cache_dirs = Vec::new();
+    if let Some(explicit) = env_path(ctx.paths, "SCOOP_CACHE") {
+        cache_dirs.push(explicit);
+    } else if let Some(scoop_root) = env_path(ctx.paths, "SCOOP") {
+        cache_dirs.push(scoop_root.join("cache"));
+    } else if let Some(home) = ctx.paths.home_dir() {
+        cache_dirs.push(home.join("scoop").join("cache"));
+    }
+
+    for dir in dedup_paths(cache_dirs) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.scoop",
+                    "Scoop downloaded package cache",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "package-manager", "windows", "scoop"])
+                .with_active_processes(["scoop", "pwsh", "powershell"]),
+            );
+        }
+    }
+}
+
+/// Electron binary download cache and `electron-builder` packaging cache across OSes.
+fn detect_electron_caches(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+    let mut electron_defaults = Vec::new();
+    let mut builder_defaults = Vec::new();
+
+    match os {
+        TargetOs::MacOs => {
+            for base in os_cache_bases(ctx.paths, os) {
+                electron_defaults.push(base.join("electron"));
+                builder_defaults.push(base.join("electron-builder"));
+            }
+        }
+        TargetOs::Windows => {
+            if let Some(local) = windows_local_appdata_dir(ctx.paths) {
+                electron_defaults.push(local.join("electron").join("Cache"));
+                builder_defaults.push(local.join("electron-builder").join("Cache"));
+            }
+        }
+        TargetOs::Linux => {
+            if let Some(cache) = xdg_cache_home(ctx.paths) {
+                electron_defaults.push(cache.join("electron"));
+                builder_defaults.push(cache.join("electron-builder"));
+            }
+        }
+    }
+
+    for dir in resolve_env_or_defaults(
+        ctx.paths,
+        &["electron_config_cache", "ELECTRON_CACHE"],
+        electron_defaults,
+    ) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.electron",
+                    "Electron binary download cache",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "electron"])
+                .with_active_processes(["electron", "node"]),
+            );
+        }
+    }
+
+    for dir in resolve_env_or_defaults(ctx.paths, &["ELECTRON_BUILDER_CACHE"], builder_defaults) {
+        if is_real_dir(&dir) {
+            out.push(
+                RuleCandidate::new(
+                    "cache.electron_builder",
+                    "electron-builder packaging cache",
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["cache", "electron", "electron-builder"])
+                .with_active_processes(["electron-builder", "node"]),
+            );
+        }
+    }
+}
+
+/// Targeted ephemeral developer tool leftovers in the OS temp directory (`npm-*`, `playwright-*`,
+/// `electron-*`, `ts-node*`). Never touches unrelated OS/user temp files.
+fn detect_temp_dev_leftovers(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
+    let temp = ctx.paths.temp_dir();
+    if !is_real_dir(&temp) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&temp) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if !(is_real_dir(&path) || is_real_file(&path)) {
+            continue;
+        }
+
+        let matched: Option<(&str, &str, &[&str], &[&str])> = if name.starts_with("npm-") {
+            Some((
+                "cache.temp.npm",
+                "npm",
+                &["cache", "temp", "npm"],
+                &["npm", "node"],
+            ))
+        } else if name.starts_with("playwright-") {
+            Some((
+                "cache.temp.playwright",
+                "Playwright",
+                &["cache", "temp", "playwright"],
+                &["playwright", "chromium", "node"],
+            ))
+        } else if name.starts_with("electron-") {
+            Some((
+                "cache.temp.electron",
+                "Electron",
+                &["cache", "temp", "electron"],
+                &["electron", "node"],
+            ))
+        } else if name.starts_with("ts-node") {
+            Some((
+                "cache.temp.ts_node",
+                "ts-node",
+                &["cache", "temp", "ts-node"],
+                &["node", "ts-node"],
+            ))
+        } else {
+            None
+        };
+
+        if let Some((rule_id, tool_label, tags, procs)) = matched {
+            out.push(
+                RuleCandidate::new(
+                    rule_id,
+                    format!("Temporary {tool_label} leftover ({name})"),
+                    Category::ToolCaches,
+                    RiskTier::SafeRebuildable,
+                    path,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(tags.iter().copied())
+                .with_active_processes(procs.iter().copied()),
+            );
         }
     }
 }
@@ -1146,5 +1629,185 @@ mod tests {
             CleanStrategy::DelegateCli { ref preview_cmd, .. } if preview_cmd == "brew cleanup --prune=all"
         ));
         assert!(items.iter().any(|c| c.path == pw_cache));
+    }
+
+    #[test]
+    fn nuget_scoop_temp_leftovers_compiler_deno_cypress_electron_and_conda_detected() {
+        let tmp = TempDir::new().unwrap();
+        let local_app = tmp.path().join("LocalAppData");
+        let ccache_dir = tmp.path().join("custom-ccache");
+        let sccache_dir = tmp.path().join("custom-sccache");
+        let deno_dir = tmp.path().join("custom-deno");
+        let cypress_dir = tmp.path().join("custom-cypress");
+
+        fs::create_dir_all(&ccache_dir).unwrap();
+        fs::create_dir_all(&sccache_dir).unwrap();
+        fs::create_dir_all(&deno_dir).unwrap();
+        fs::create_dir_all(&cypress_dir).unwrap();
+
+        let provider = StaticPathProvider::from_root(tmp.path())
+            .with_env("LOCALAPPDATA", local_app.to_string_lossy())
+            .with_env("CCACHE_DIR", ccache_dir.to_string_lossy())
+            .with_env("SCCACHE_DIR", sccache_dir.to_string_lossy())
+            .with_env("DENO_DIR", deno_dir.to_string_lossy())
+            .with_env("CYPRESS_CACHE_FOLDER", cypress_dir.to_string_lossy());
+
+        // NuGet packages + Windows v3-cache + protected NuGet.Config
+        let nuget_pkgs = provider.home.join(".nuget").join("packages");
+        let nuget_v3 = local_app.join("NuGet").join("v3-cache");
+        let nuget_cfg = provider
+            .home
+            .join(".nuget")
+            .join("NuGet")
+            .join("NuGet.Config");
+        fs::create_dir_all(&nuget_pkgs).unwrap();
+        fs::create_dir_all(&nuget_v3).unwrap();
+        fs::create_dir_all(nuget_cfg.parent().unwrap()).unwrap();
+        fs::write(&nuget_cfg, b"<configuration/>").unwrap();
+
+        // Scoop cache (Windows-only) + protected apps/
+        let scoop_cache = provider.home.join("scoop").join("cache");
+        let scoop_apps = provider.home.join("scoop").join("apps");
+        fs::create_dir_all(&scoop_cache).unwrap();
+        fs::create_dir_all(&scoop_apps).unwrap();
+
+        // Electron & electron-builder caches (Windows)
+        let electron_cache = local_app.join("electron").join("Cache");
+        let builder_cache = local_app.join("electron-builder").join("Cache");
+        fs::create_dir_all(&electron_cache).unwrap();
+        fs::create_dir_all(&builder_cache).unwrap();
+
+        // Conda/Mamba pkgs/cache + protected envs/
+        let conda_pkgs_cache = provider.home.join("miniconda3").join("pkgs").join("cache");
+        let conda_envs = provider.home.join("miniconda3").join("envs").join("ml");
+        fs::create_dir_all(&conda_pkgs_cache).unwrap();
+        fs::create_dir_all(&conda_envs).unwrap();
+
+        // Targeted temp dev leftovers + unrelated temp file that MUST NOT match
+        let tmp_npm = provider.temp.join("npm-12345");
+        let tmp_pw = provider.temp.join("playwright-artifacts-1");
+        let tmp_el = provider.temp.join("electron-download-abc");
+        let tmp_ts = provider.temp.join("ts-node-cache");
+        let tmp_other = provider.temp.join("user-notes.txt");
+        fs::create_dir_all(&tmp_npm).unwrap();
+        fs::create_dir_all(&tmp_pw).unwrap();
+        fs::create_dir_all(&tmp_el).unwrap();
+        fs::create_dir_all(&tmp_ts).unwrap();
+        fs::write(&tmp_other, b"keep").unwrap();
+
+        let cfg = AppConfig::default_for_provider(&provider);
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        let win_items = ToolCacheDetector::for_os(TargetOs::Windows).detect(&ctx);
+        for expected in [
+            &nuget_pkgs,
+            &nuget_v3,
+            &scoop_cache,
+            &ccache_dir,
+            &sccache_dir,
+            &deno_dir,
+            &cypress_dir,
+            &electron_cache,
+            &builder_cache,
+            &conda_pkgs_cache,
+            &tmp_npm,
+            &tmp_pw,
+            &tmp_el,
+            &tmp_ts,
+        ] {
+            assert_eq!(
+                win_items
+                    .iter()
+                    .find(|c| &c.path == expected)
+                    .unwrap_or_else(|| panic!("missing expected cache: {}", expected.display()))
+                    .risk_tier,
+                RiskTier::SafeRebuildable
+            );
+        }
+
+        // Protected paths MUST NEVER be emitted
+        assert!(!win_items.iter().any(|c| c.path == nuget_cfg));
+        assert!(!win_items.iter().any(|c| c.path == scoop_apps));
+        assert!(!win_items.iter().any(|c| c.path == conda_envs));
+        assert!(
+            !win_items
+                .iter()
+                .any(|c| c.path == provider.home.join("miniconda3").join("pkgs"))
+        );
+        assert!(!win_items.iter().any(|c| c.path == tmp_other));
+
+        // Scoop is Windows-only; Linux scan must NOT emit Scoop
+        let linux_items = ToolCacheDetector::for_os(TargetOs::Linux).detect(&ctx);
+        assert!(!linux_items.iter().any(|c| c.path == scoop_cache));
+        assert!(linux_items.iter().any(|c| c.path == conda_pkgs_cache));
+        assert!(linux_items.iter().any(|c| c.path == ccache_dir));
+        assert!(linux_items.iter().any(|c| c.path == deno_dir));
+    }
+
+    #[test]
+    fn macos_and_linux_default_compiler_deno_cypress_electron_paths_detected() {
+        let tmp = TempDir::new().unwrap();
+        let xdg_cache = tmp.path().join("xdg-cache");
+        let provider = StaticPathProvider::from_root(tmp.path())
+            .with_env("XDG_CACHE_HOME", xdg_cache.to_string_lossy());
+
+        let mac_caches = provider.home.join("Library").join("Caches");
+        let mac_sccache = mac_caches.join("Mozilla.sccache");
+        let mac_deno = mac_caches.join("deno");
+        let mac_cypress = mac_caches.join("Cypress");
+        let mac_electron = mac_caches.join("electron");
+        let mac_builder = mac_caches.join("electron-builder");
+        let dot_ccache = provider.home.join(".ccache");
+        for dir in [
+            &mac_sccache,
+            &mac_deno,
+            &mac_cypress,
+            &mac_electron,
+            &mac_builder,
+            &dot_ccache,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let lin_sccache = xdg_cache.join("sccache");
+        let lin_deno = xdg_cache.join("deno");
+        let lin_cypress = xdg_cache.join("Cypress");
+        for dir in [&lin_sccache, &lin_deno, &lin_cypress] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let cfg = AppConfig::default_for_provider(&provider);
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        let mac_items = ToolCacheDetector::for_os(TargetOs::MacOs).detect(&ctx);
+        for p in [
+            &mac_sccache,
+            &mac_deno,
+            &mac_cypress,
+            &mac_electron,
+            &mac_builder,
+            &dot_ccache,
+        ] {
+            assert!(
+                mac_items.iter().any(|c| &c.path == p),
+                "missing macOS default cache {}",
+                p.display()
+            );
+        }
+
+        let lin_items = ToolCacheDetector::for_os(TargetOs::Linux).detect(&ctx);
+        for p in [&lin_sccache, &lin_deno, &lin_cypress, &dot_ccache] {
+            assert!(
+                lin_items.iter().any(|c| &c.path == p),
+                "missing Linux default cache {}",
+                p.display()
+            );
+        }
     }
 }

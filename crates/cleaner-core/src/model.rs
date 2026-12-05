@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -134,12 +135,45 @@ impl SafetyReason {
     }
 }
 
+/// Result of a single stage in the 7-stage fail-closed safety pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafetyStageCheck {
+    pub stage: u8,
+    pub key: String,
+    pub status: SafetyStatus,
+    #[serde(default)]
+    pub reason_codes: Vec<String>,
+}
+
+impl SafetyStageCheck {
+    pub fn new(
+        stage: u8,
+        key: impl Into<String>,
+        status: SafetyStatus,
+        reason_codes: Vec<String>,
+    ) -> Self {
+        Self {
+            stage,
+            key: key.into(),
+            status,
+            reason_codes,
+        }
+    }
+
+    pub fn pass(stage: u8, key: impl Into<String>) -> Self {
+        Self::new(stage, key, SafetyStatus::Allow, Vec::new())
+    }
+}
+
 /// Result of evaluating a candidate against the protection engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SafetyDecision {
     pub status: SafetyStatus,
     pub reasons: Vec<SafetyReason>,
+    #[serde(default)]
+    pub stages: Vec<SafetyStageCheck>,
 }
 
 impl Default for SafetyDecision {
@@ -153,6 +187,7 @@ impl SafetyDecision {
         Self {
             status: SafetyStatus::Allow,
             reasons: Vec::new(),
+            stages: Vec::new(),
         }
     }
 
@@ -160,6 +195,7 @@ impl SafetyDecision {
         Self {
             status: SafetyStatus::Warn,
             reasons,
+            stages: Vec::new(),
         }
     }
 
@@ -167,7 +203,13 @@ impl SafetyDecision {
         Self {
             status: SafetyStatus::Block,
             reasons,
+            stages: Vec::new(),
         }
+    }
+
+    pub fn with_stages(mut self, stages: Vec<SafetyStageCheck>) -> Self {
+        self.stages = stages;
+        self
     }
 
     pub fn is_blocked(&self) -> bool {
@@ -178,12 +220,36 @@ impl SafetyDecision {
         self.status == SafetyStatus::Allow
     }
 
-    /// Merges another decision, escalating status (`Allow < Warn < Block`) and appending reasons.
+    /// Merges another decision, escalating status (`Allow < Warn < Block`), appending reasons,
+    /// and reconciling any stage breakdowns.
     pub fn merge(&mut self, other: SafetyDecision) {
         if other.status > self.status {
             self.status = other.status;
         }
         self.reasons.extend(other.reasons);
+        if self.stages.is_empty() {
+            self.stages = other.stages;
+        } else if !other.stages.is_empty() {
+            let mut appended = false;
+            for incoming in other.stages {
+                if let Some(existing) = self.stages.iter_mut().find(|s| s.stage == incoming.stage) {
+                    if incoming.status > existing.status {
+                        existing.status = incoming.status;
+                    }
+                    for code in incoming.reason_codes {
+                        if !existing.reason_codes.iter().any(|c| c == &code) {
+                            existing.reason_codes.push(code);
+                        }
+                    }
+                } else {
+                    self.stages.push(incoming);
+                    appended = true;
+                }
+            }
+            if appended {
+                self.stages.sort_by_key(|s| s.stage);
+            }
+        }
     }
 
     pub fn push_warn(&mut self, reason: SafetyReason) {
@@ -262,6 +328,10 @@ pub enum ScanEvent {
         scanned_entries: u64,
         found_items: u64,
         current_path: String,
+        #[serde(default)]
+        found_reclaimable_bytes: u64,
+        #[serde(default)]
+        found_physical_bytes: u64,
     },
     ItemFound {
         item: ScanItem,
@@ -432,10 +502,116 @@ pub struct AuditEntry {
     pub action: String,
     pub path: String,
     pub rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<Category>,
     pub freed_bytes: u64,
     pub status: String,
     pub trashed_location: Option<String>,
     pub error: Option<String>,
+}
+
+/// Immediate child file or subdirectory summary returned by the read-only item inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildEntryInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub physical_bytes: u64,
+    pub file_count: u64,
+}
+
+/// Bounded read-only breakdown of the largest immediate children inside a scanned item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemChildrenReport {
+    pub total_physical_bytes: u64,
+    pub total_children_count: usize,
+    pub truncated: bool,
+    pub other_bytes: u64,
+    pub other_count: usize,
+    pub children: Vec<ChildEntryInfo>,
+}
+
+/// Single calendar-day bucket in the cumulative savings sparkline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailySavingsPoint {
+    pub date: String,
+    pub freed_bytes: u64,
+    pub run_count: usize,
+}
+
+/// Cumulative lifetime savings telemetry computed from the audit journal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavingsStats {
+    pub total_freed_bytes: u64,
+    pub total_runs: usize,
+    pub total_items_cleaned: usize,
+    pub by_category: BTreeMap<Category, u64>,
+    pub daily_series: Vec<DailySavingsPoint>,
+}
+
+impl SavingsStats {
+    /// Returns an empty `SavingsStats` pre-seeded with `0` for every canonical `Category`.
+    pub fn empty_with_categories() -> Self {
+        let mut by_category = BTreeMap::new();
+        for cat in Category::all() {
+            by_category.insert(cat, 0);
+        }
+        Self {
+            total_freed_bytes: 0,
+            total_runs: 0,
+            total_items_cleaned: 0,
+            by_category,
+            daily_series: Vec::new(),
+        }
+    }
+}
+
+/// Identifier for one of the four built-in Quick Cleanup Presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresetId {
+    SafeQuick,
+    AiMediaLogs,
+    StaleBuilds,
+    DeepCaches,
+}
+
+impl PresetId {
+    /// Returns all 4 presets in canonical display order.
+    pub fn all() -> [PresetId; 4] {
+        [
+            PresetId::SafeQuick,
+            PresetId::AiMediaLogs,
+            PresetId::StaleBuilds,
+            PresetId::DeepCaches,
+        ]
+    }
+
+    /// Returns the kebab-case CLI slug for this preset.
+    pub fn as_slug(self) -> &'static str {
+        match self {
+            PresetId::SafeQuick => "safe-quick",
+            PresetId::AiMediaLogs => "ai-media-logs",
+            PresetId::StaleBuilds => "stale-builds",
+            PresetId::DeepCaches => "deep-caches",
+        }
+    }
+}
+
+/// Computed selection summary for a Quick Cleanup Preset over a `ScanReport`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetSummary {
+    pub id: PresetId,
+    pub item_ids: Vec<String>,
+    pub item_count: usize,
+    pub reclaimable_bytes: u64,
+    pub physical_bytes: u64,
+    pub shared_hardlink_bytes: u64,
 }
 
 /// Summary returned after attempting to restore a previous run from Trash.

@@ -18,9 +18,9 @@ pub use artifacts::{ParsedWorktree, ProjectBuildDetector, parse_git_worktree_por
 pub use caches::ToolCacheDetector;
 pub use cleaner_core::{Category, DiscoveryContext, RuleCandidate, RuleDetector};
 pub use models_docker::{
-    CliRuntimeProbe, DockerDfRow, ModelsDockerDetector, NoopRuntimeProbe, OllamaModelInfo,
-    RuntimeProbe, parse_docker_system_df, parse_human_size_bytes, parse_ollama_list,
-    parse_ollama_models,
+    CliRuntimeProbe, DockerBuildxDuSummary, DockerDfRow, ModelsDockerDetector, NoopRuntimeProbe,
+    OllamaModelInfo, RuntimeProbe, parse_docker_buildx_du, parse_docker_system_df,
+    parse_human_size_bytes, parse_ollama_list, parse_ollama_models,
 };
 pub use paths::{TargetOs, VsCodeFork, vscode_family_data_dirs, vscode_family_data_dirs_for_os};
 

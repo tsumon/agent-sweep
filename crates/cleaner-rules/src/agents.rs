@@ -57,10 +57,13 @@ impl RuleDetector for AgentDataDetector {
         }
 
         let mut out = Vec::new();
-        detect_antigravity(ctx, self.os, &mut out);
+        detect_vscode_family_ides(ctx, self.os, &mut out);
+        detect_antigravity(ctx, &mut out);
+        detect_gemini_cli(ctx, &mut out);
         detect_claude_code(ctx, &mut out);
-        detect_cursor(ctx, self.os, &mut out);
-        detect_windsurf(ctx, self.os, &mut out);
+        detect_cursor_home(ctx, &mut out);
+        detect_windsurf_home(ctx, &mut out);
+        detect_kiro_and_trae_home(ctx, &mut out);
         detect_codex_cli(ctx, &mut out);
         detect_opencode(ctx, self.os, &mut out);
         detect_cline_and_roo(ctx, self.os, &mut out);
@@ -68,13 +71,157 @@ impl RuleDetector for AgentDataDetector {
         detect_aider(ctx, &mut out);
         detect_copilot(ctx, self.os, &mut out);
         detect_goose(ctx, self.os, &mut out);
+        detect_jetbrains(ctx, self.os, &mut out);
 
         deduplicate_candidates(out)
     }
 }
 
-/// 1.1 Antigravity (IDE & CLI `agy`)
-fn detect_antigravity(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+/// 1.0 Unified VS Code-family IDE caches, `User/History`, orphaned vs active `workspaceStorage`,
+/// and offline-compactible `state.vscdb` across VS Code, VS Code Insiders, Cursor, Windsurf,
+/// Antigravity, VSCodium, Kiro, and Trae.
+fn detect_vscode_family_ides(
+    ctx: &DiscoveryContext<'_>,
+    os: TargetOs,
+    out: &mut Vec<RuleCandidate>,
+) {
+    const IDE_CACHE_SUBDIRS: &[&str] = &[
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnCache",
+        "CachedData",
+        "CachedExtensionVSIXs",
+        "logs",
+        "Crashpad",
+    ];
+
+    for &fork in VsCodeFork::ALL {
+        let procs = fork.process_names();
+        let slug = fork.slug();
+        let display = fork.display_name();
+        let cache_rule_id = format!("agent.{slug}.ide_cache");
+        let history_rule_id = format!("agent.{slug}.user_history");
+        let ws_orphan_rule_id = format!("agent.{slug}.workspace_storage_orphaned");
+        let ws_active_rule_id = format!("agent.{slug}.workspace_storage_active");
+        let state_db_rule_id = format!("agent.{slug}.state_vscdb");
+        let guidance_key = if fork == VsCodeFork::Cursor {
+            "cursor_state_vscdb_vacuum"
+        } else {
+            "sqlite_vacuum_offline"
+        };
+
+        for ide_dir in vscode_family_data_dirs_for_os(ctx.paths, os, fork) {
+            if !is_real_dir(&ide_dir) {
+                continue;
+            }
+
+            emit_ide_caches(
+                &ide_dir,
+                IDE_CACHE_SUBDIRS,
+                &cache_rule_id,
+                display,
+                &["agent", slug, "ide-cache"],
+                procs,
+                out,
+            );
+
+            let user_dir = ide_dir.join("User");
+
+            // User/History -> T2
+            let history_dir = user_dir.join("History");
+            if is_real_dir(&history_dir) {
+                out.push(
+                    RuleCandidate::new(
+                        &history_rule_id,
+                        format!("{display} local file History"),
+                        Category::AgentData,
+                        RiskTier::CautionHistory,
+                        history_dir,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["agent", slug, "history"])
+                    .with_active_processes(procs.iter().copied())
+                    .with_selected_by_default(false),
+                );
+            }
+
+            // User/workspaceStorage/<hash>: inspect `workspace.json` to distinguish orphaned (T1)
+            // vs active (T2), never emitting parent `workspaceStorage` alongside per-hash dirs.
+            let ws_storage_dir = user_dir.join("workspaceStorage");
+            if is_real_dir(&ws_storage_dir)
+                && let Ok(entries) = fs::read_dir(&ws_storage_dir)
+            {
+                for entry in entries.flatten() {
+                    let hash_dir = entry.path();
+                    if !is_real_dir(&hash_dir) {
+                        continue;
+                    }
+                    let hash_name = entry.file_name().to_string_lossy().into_owned();
+                    match inspect_workspace_storage_dir(&hash_dir) {
+                        WorkspaceStorageStatus::Orphaned(missing_target) => {
+                            out.push(
+                                RuleCandidate::new(
+                                    &ws_orphan_rule_id,
+                                    format!(
+                                        "{display} orphaned workspaceStorage ({hash_name} -> {})",
+                                        missing_target.display()
+                                    ),
+                                    Category::AgentData,
+                                    RiskTier::SafeRebuildable,
+                                    hash_dir,
+                                    CleanStrategy::Trash,
+                                )
+                                .with_tags(["agent", slug, "orphaned"])
+                                .with_active_processes(procs.iter().copied()),
+                            );
+                        }
+                        WorkspaceStorageStatus::Active => {
+                            out.push(
+                                RuleCandidate::new(
+                                    &ws_active_rule_id,
+                                    format!("{display} workspaceStorage ({hash_name})"),
+                                    Category::AgentData,
+                                    RiskTier::CautionHistory,
+                                    hash_dir,
+                                    CleanStrategy::Trash,
+                                )
+                                .with_tags(["agent", slug, "history"])
+                                .with_active_processes(procs.iter().copied())
+                                .with_selected_by_default(false),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // User/globalStorage/state.vscdb -> T3 VacuumOffline (NEVER raw delete!)
+            let state_db = user_dir.join("globalStorage").join("state.vscdb");
+            if let Some((size, mtime)) = measure_advisory_file(&state_db) {
+                out.push(
+                    RuleCandidate::new(
+                        &state_db_rule_id,
+                        format!("{display} state.vscdb (Offline SQLite VACUUM)"),
+                        Category::AgentData,
+                        RiskTier::HighRiskExternal,
+                        state_db,
+                        CleanStrategy::VacuumOffline {
+                            guidance_key: guidance_key.to_string(),
+                        },
+                    )
+                    .with_tags(["agent", slug, "sqlite", "advisory"])
+                    .with_active_processes(procs.iter().copied())
+                    .with_precomputed_size(size)
+                    .with_precomputed_mtime_ms(mtime)
+                    .with_selected_by_default(false),
+                );
+            }
+        }
+    }
+}
+
+/// 1.1 Antigravity (IDE & CLI `agy`) home session/recording/brain data
+fn detect_antigravity(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
     let active_days = ctx.options.effective_active_days(ctx.config);
     let procs = VsCodeFork::Antigravity.process_names();
 
@@ -143,21 +290,33 @@ fn detect_antigravity(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<Ru
                         .with_selected_by_default(false),
                     );
                 } else {
-                    let ephemeral_subpaths: &[(&str, &str, &str)] = &[
-                        ("scratch", "agent.antigravity.brain_scratch", "scratch"),
+                    let ephemeral_subpaths: &[(&[&str], &str, &str)] = &[
+                        (&["scratch"], "agent.antigravity.brain_scratch", "scratch"),
                         (
-                            ".tempmediaStorage",
+                            &[".tempmediaStorage"],
                             "agent.antigravity.brain_temp_media",
                             "temp media",
                         ),
                         (
-                            ".system_generated/logs",
+                            &[".system_generated", "logs"],
                             "agent.antigravity.brain_logs",
                             "logs",
                         ),
+                        (
+                            &[".system_generated", "steps"],
+                            "agent.antigravity.brain_steps",
+                            "steps",
+                        ),
+                        (
+                            &["browser_sandbox"],
+                            "agent.antigravity.brain_browser_sandbox",
+                            "browser sandbox",
+                        ),
                     ];
-                    for (rel, rule_id, desc) in ephemeral_subpaths {
-                        let sub = session_dir.join(rel);
+                    for (parts, rule_id, desc) in ephemeral_subpaths {
+                        let sub = parts
+                            .iter()
+                            .fold(session_dir.clone(), |acc, part| acc.join(part));
                         if is_real_dir(&sub) {
                             out.push(
                                 RuleCandidate::new(
@@ -244,26 +403,34 @@ fn detect_antigravity(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<Ru
             }
         }
     }
+}
 
-    // <IDE_DATA=Antigravity> caches -> T1
-    for ide_dir in vscode_family_data_dirs_for_os(ctx.paths, os, VsCodeFork::Antigravity) {
-        emit_ide_caches(
-            &ide_dir,
-            &[
-                "Cache",
-                "Code Cache",
-                "GPUCache",
-                "CachedData",
-                "CachedExtensionVSIXs",
-                "logs",
-                "Crashpad",
-            ],
-            "agent.antigravity.ide_cache",
-            "Antigravity IDE",
-            &["agent", "antigravity", "ide-cache"],
-            procs,
-            out,
-        );
+/// 1.1b Gemini CLI (`~/.gemini/tmp` ONLY — strictly protects `settings.json`,
+/// `oauth_creds.json`, `GEMINI.md`, and sibling `~/.gemini/antigravity`).
+fn detect_gemini_cli(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
+    let mut roots = Vec::new();
+    if let Some(override_home) = env_path(ctx.paths, "GEMINI_CLI_HOME") {
+        roots.push(override_home.join(".gemini"));
+    } else if let Some(home) = ctx.paths.home_dir() {
+        roots.push(home.join(".gemini"));
+    }
+
+    for root in dedup_paths(roots) {
+        let tmp_dir = root.join("tmp");
+        if is_real_dir(&tmp_dir) {
+            out.push(
+                RuleCandidate::new(
+                    "agent.gemini_cli.tmp",
+                    "Gemini CLI temporary cache (~/.gemini/tmp)",
+                    Category::AgentData,
+                    RiskTier::SafeRebuildable,
+                    tmp_dir,
+                    CleanStrategy::Trash,
+                )
+                .with_tags(["agent", "gemini-cli", "tmp"])
+                .with_active_processes(["gemini"]),
+            );
+        }
     }
 }
 
@@ -400,124 +567,9 @@ fn detect_claude_code(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) 
     }
 }
 
-/// 1.3 Cursor (`<IDE_DATA=Cursor>` + `~/.cursor`)
-fn detect_cursor(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+/// 1.3 Cursor home agent data (`~/.cursor/projects`)
+fn detect_cursor_home(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
     let procs = VsCodeFork::Cursor.process_names();
-
-    for ide_dir in vscode_family_data_dirs_for_os(ctx.paths, os, VsCodeFork::Cursor) {
-        if !is_real_dir(&ide_dir) {
-            continue;
-        }
-
-        emit_ide_caches(
-            &ide_dir,
-            &[
-                "CachedData",
-                "CachedExtensionVSIXs",
-                "Cache",
-                "Code Cache",
-                "GPUCache",
-                "DawnCache",
-                "logs",
-                "Crashpad",
-            ],
-            "agent.cursor.ide_cache",
-            "Cursor",
-            &["agent", "cursor", "ide-cache"],
-            procs,
-            out,
-        );
-
-        let user_dir = ide_dir.join("User");
-
-        // User/History -> T2
-        let history_dir = user_dir.join("History");
-        if is_real_dir(&history_dir) {
-            out.push(
-                RuleCandidate::new(
-                    "agent.cursor.user_history",
-                    "Cursor local file History",
-                    Category::AgentData,
-                    RiskTier::CautionHistory,
-                    history_dir,
-                    CleanStrategy::Trash,
-                )
-                .with_tags(["agent", "cursor", "history"])
-                .with_active_processes(procs.iter().copied())
-                .with_selected_by_default(false),
-            );
-        }
-
-        // User/workspaceStorage/<hash>: inspect `workspace.json` to distinguish orphaned (T1) vs active (T2).
-        let ws_storage_dir = user_dir.join("workspaceStorage");
-        if is_real_dir(&ws_storage_dir)
-            && let Ok(entries) = fs::read_dir(&ws_storage_dir)
-        {
-            for entry in entries.flatten() {
-                let hash_dir = entry.path();
-                if !is_real_dir(&hash_dir) {
-                    continue;
-                }
-                let hash_name = entry.file_name().to_string_lossy().into_owned();
-                match inspect_workspace_storage_dir(&hash_dir) {
-                    WorkspaceStorageStatus::Orphaned(missing_target) => {
-                        out.push(
-                            RuleCandidate::new(
-                                "agent.cursor.workspace_storage_orphaned",
-                                format!(
-                                    "Cursor orphaned workspaceStorage ({hash_name} -> {})",
-                                    missing_target.display()
-                                ),
-                                Category::AgentData,
-                                RiskTier::SafeRebuildable,
-                                hash_dir,
-                                CleanStrategy::Trash,
-                            )
-                            .with_tags(["agent", "cursor", "orphaned"])
-                            .with_active_processes(procs.iter().copied()),
-                        );
-                    }
-                    WorkspaceStorageStatus::Active => {
-                        out.push(
-                            RuleCandidate::new(
-                                "agent.cursor.workspace_storage_active",
-                                format!("Cursor workspaceStorage ({hash_name})"),
-                                Category::AgentData,
-                                RiskTier::CautionHistory,
-                                hash_dir,
-                                CleanStrategy::Trash,
-                            )
-                            .with_tags(["agent", "cursor", "history"])
-                            .with_active_processes(procs.iter().copied())
-                            .with_selected_by_default(false),
-                        );
-                    }
-                }
-            }
-        }
-
-        // User/globalStorage/state.vscdb -> T3 VacuumOffline (NEVER raw delete!)
-        let state_db = user_dir.join("globalStorage").join("state.vscdb");
-        if let Some((size, mtime)) = measure_advisory_file(&state_db) {
-            out.push(
-                RuleCandidate::new(
-                    "agent.cursor.state_vscdb",
-                    "Cursor state.vscdb (Offline SQLite VACUUM)",
-                    Category::AgentData,
-                    RiskTier::HighRiskExternal,
-                    state_db,
-                    CleanStrategy::VacuumOffline {
-                        guidance_key: "cursor_state_vscdb_vacuum".to_string(),
-                    },
-                )
-                .with_tags(["agent", "cursor", "sqlite", "advisory"])
-                .with_active_processes(procs.iter().copied())
-                .with_precomputed_size(size)
-                .with_precomputed_mtime_ms(mtime)
-                .with_selected_by_default(false),
-            );
-        }
-    }
 
     // ~/.cursor/projects -> T2
     if let Some(home) = ctx.paths.home_dir() {
@@ -540,63 +592,9 @@ fn detect_cursor(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCan
     }
 }
 
-/// 1.4 Windsurf / Codeium
-fn detect_windsurf(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+/// 1.4 Windsurf / Codeium home agent data (`~/.codeium/windsurf`)
+fn detect_windsurf_home(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
     let procs = VsCodeFork::Windsurf.process_names();
-
-    for ide_dir in vscode_family_data_dirs_for_os(ctx.paths, os, VsCodeFork::Windsurf) {
-        if !is_real_dir(&ide_dir) {
-            continue;
-        }
-        emit_ide_caches(
-            &ide_dir,
-            &[
-                "CachedData",
-                "CachedExtensionVSIXs",
-                "Cache",
-                "Code Cache",
-                "GPUCache",
-                "logs",
-                "Crashpad",
-            ],
-            "agent.windsurf.ide_cache",
-            "Windsurf",
-            &["agent", "windsurf", "ide-cache"],
-            procs,
-            out,
-        );
-
-        let user_dir = ide_dir.join("User");
-        for (sub, rule_id, label) in [
-            (
-                "History",
-                "agent.windsurf.user_history",
-                "Windsurf local file History",
-            ),
-            (
-                "workspaceStorage",
-                "agent.windsurf.workspace_storage",
-                "Windsurf workspaceStorage",
-            ),
-        ] {
-            let dir = user_dir.join(sub);
-            if is_real_dir(&dir) {
-                out.push(
-                    RuleCandidate::new(
-                        rule_id,
-                        label,
-                        Category::AgentData,
-                        RiskTier::CautionHistory,
-                        dir,
-                        CleanStrategy::Trash,
-                    )
-                    .with_tags(["agent", "windsurf", "history"])
-                    .with_active_processes(procs.iter().copied())
-                    .with_selected_by_default(false),
-                );
-            }
-        }
-    }
 
     if let Some(home) = ctx.paths.home_dir() {
         let ws_root = home.join(".codeium").join("windsurf");
@@ -644,6 +642,133 @@ fn detect_windsurf(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleC
                     )
                     .with_tags(["agent", "windsurf", "history"])
                     .with_active_processes(procs.iter().copied())
+                    .with_selected_by_default(false),
+                );
+            }
+        }
+    }
+}
+
+/// 1.4b Kiro (`~/.kiro`) & Trae (`~/.trae`) home agent data dirs across macOS/Windows/Linux.
+/// Strictly protects settings, steering, hooks, rules, and auth/MCP configs.
+fn detect_kiro_and_trae_home(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
+    let kiro_procs = VsCodeFork::Kiro.process_names();
+    let kiro_defaults = ctx
+        .paths
+        .home_dir()
+        .map(|h| vec![h.join(".kiro")])
+        .unwrap_or_default();
+    for kiro_root in resolve_env_or_defaults(ctx.paths, &["KIRO_HOME"], kiro_defaults) {
+        if !is_real_dir(&kiro_root) {
+            continue;
+        }
+        for (sub, rule_id, label) in [
+            ("logs", "agent.kiro.logs", "Kiro agent logs"),
+            ("cache", "agent.kiro.cache", "Kiro agent cache"),
+            ("tmp", "agent.kiro.tmp", "Kiro temporary files"),
+        ] {
+            let dir = kiro_root.join(sub);
+            if is_real_dir(&dir) {
+                out.push(
+                    RuleCandidate::new(
+                        rule_id,
+                        label,
+                        Category::AgentData,
+                        RiskTier::SafeRebuildable,
+                        dir,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["agent", "kiro"])
+                    .with_active_processes(kiro_procs.iter().copied()),
+                );
+            }
+        }
+        for (sub, rule_id, label) in [
+            ("sessions", "agent.kiro.sessions", "Kiro agent sessions"),
+            ("history", "agent.kiro.history", "Kiro agent history"),
+        ] {
+            let dir = kiro_root.join(sub);
+            if is_real_dir(&dir) {
+                out.push(
+                    RuleCandidate::new(
+                        rule_id,
+                        label,
+                        Category::AgentData,
+                        RiskTier::CautionHistory,
+                        dir,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["agent", "kiro", "history"])
+                    .with_active_processes(kiro_procs.iter().copied())
+                    .with_selected_by_default(false),
+                );
+            }
+        }
+    }
+
+    let trae_procs = VsCodeFork::Trae.process_names();
+    let trae_defaults = ctx
+        .paths
+        .home_dir()
+        .map(|h| vec![h.join(".trae")])
+        .unwrap_or_default();
+    for trae_root in resolve_env_or_defaults(ctx.paths, &["TRAE_HOME"], trae_defaults) {
+        if !is_real_dir(&trae_root) {
+            continue;
+        }
+        for (sub, rule_id, label) in [
+            ("logs", "agent.trae.logs", "Trae agent logs"),
+            ("cache", "agent.trae.cache", "Trae agent cache"),
+            ("tmp", "agent.trae.tmp", "Trae temporary files"),
+            (
+                "code_tracker",
+                "agent.trae.code_tracker",
+                "Trae code tracker cache",
+            ),
+            (
+                "implicit",
+                "agent.trae.implicit",
+                "Trae implicit context cache",
+            ),
+        ] {
+            let dir = trae_root.join(sub);
+            if is_real_dir(&dir) {
+                out.push(
+                    RuleCandidate::new(
+                        rule_id,
+                        label,
+                        Category::AgentData,
+                        RiskTier::SafeRebuildable,
+                        dir,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["agent", "trae"])
+                    .with_active_processes(trae_procs.iter().copied()),
+                );
+            }
+        }
+        for (sub, rule_id, label) in [
+            ("sessions", "agent.trae.sessions", "Trae agent sessions"),
+            ("history", "agent.trae.history", "Trae agent history"),
+            (
+                "projects",
+                "agent.trae.projects",
+                "Trae agent project transcripts",
+            ),
+        ] {
+            let dir = trae_root.join(sub);
+            if is_real_dir(&dir) {
+                out.push(
+                    RuleCandidate::new(
+                        rule_id,
+                        label,
+                        Category::AgentData,
+                        RiskTier::CautionHistory,
+                        dir,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["agent", "trae", "history"])
+                    .with_active_processes(trae_procs.iter().copied())
                     .with_selected_by_default(false),
                 );
             }
@@ -1170,6 +1295,8 @@ fn detect_aider(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
         "dist",
         "build",
         ".build",
+        ".zig-cache",
+        ".dart_tool",
     ];
     let roots = effective_scan_roots(ctx);
     let collected: Mutex<Vec<RuleCandidate>> = Mutex::new(Vec::new());
@@ -1480,6 +1607,147 @@ fn detect_goose(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCand
                 .with_active_processes(procs)
                 .with_selected_by_default(false),
             );
+        }
+    }
+}
+
+/// 1.12 JetBrains IDEs & AI Assistant caches/logs (`~/Library/Caches/JetBrains/*`,
+/// `~/Library/Logs/JetBrains/*`, `%LOCALAPPDATA%\JetBrains\*`, `$XDG_CACHE_HOME/JetBrains/*`).
+/// Strictly protects IDE config/options (`Application Support/JetBrains`, `%APPDATA%\JetBrains`,
+/// `$XDG_CONFIG_HOME/JetBrains`) and Windows `%LOCALAPPDATA%\JetBrains\Toolbox` installed apps.
+fn detect_jetbrains(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
+    let procs = [
+        "idea",
+        "pycharm",
+        "webstorm",
+        "goland",
+        "rustrover",
+        "clion",
+        "rider",
+        "phpstorm",
+        "rubymine",
+        "datagrip",
+        "fleet",
+        "studio",
+    ];
+
+    let mut cache_roots = Vec::new();
+    let mut log_roots = Vec::new();
+
+    match os {
+        TargetOs::MacOs => {
+            if let Some(home) = ctx.paths.home_dir() {
+                cache_roots.push(home.join("Library").join("Caches").join("JetBrains"));
+                log_roots.push(home.join("Library").join("Logs").join("JetBrains"));
+            }
+        }
+        TargetOs::Windows => {
+            if let Some(local) = windows_local_appdata_dir(ctx.paths) {
+                cache_roots.push(local.join("JetBrains"));
+            }
+        }
+        TargetOs::Linux => {
+            if let Some(cache) = xdg_cache_home(ctx.paths) {
+                cache_roots.push(cache.join("JetBrains"));
+            }
+        }
+    }
+
+    for cache_root in dedup_paths(cache_roots) {
+        if !is_real_dir(&cache_root) {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&cache_root) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if !is_real_dir(&child) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.')
+                    || name.eq_ignore_ascii_case("config")
+                    || name.eq_ignore_ascii_case("options")
+                    || name.eq_ignore_ascii_case("consentoptions")
+                {
+                    continue;
+                }
+                // On Windows, `%LOCALAPPDATA%\JetBrains\Toolbox` hosts installed IDE binaries;
+                // only expose its ephemeral `cache` / `logs` subdirs, never the whole Toolbox dir.
+                if os == TargetOs::Windows && name.eq_ignore_ascii_case("toolbox") {
+                    for (sub, rule_id, label) in [
+                        (
+                            "cache",
+                            "agent.jetbrains.toolbox_cache",
+                            "JetBrains Toolbox cache",
+                        ),
+                        (
+                            "logs",
+                            "agent.jetbrains.toolbox_logs",
+                            "JetBrains Toolbox logs",
+                        ),
+                    ] {
+                        let sub_dir = child.join(sub);
+                        if is_real_dir(&sub_dir) {
+                            out.push(
+                                RuleCandidate::new(
+                                    rule_id,
+                                    label,
+                                    Category::AgentData,
+                                    RiskTier::SafeRebuildable,
+                                    sub_dir,
+                                    CleanStrategy::Trash,
+                                )
+                                .with_tags(["agent", "jetbrains", "ide-cache"])
+                                .with_active_processes(procs),
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                out.push(
+                    RuleCandidate::new(
+                        "agent.jetbrains.cache",
+                        format!("JetBrains IDE & AI cache ({name})"),
+                        Category::AgentData,
+                        RiskTier::SafeRebuildable,
+                        child,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["agent", "jetbrains", "ide-cache"])
+                    .with_active_processes(procs),
+                );
+            }
+        }
+    }
+
+    for log_root in dedup_paths(log_roots) {
+        if !is_real_dir(&log_root) {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&log_root) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if !is_real_dir(&child) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                out.push(
+                    RuleCandidate::new(
+                        "agent.jetbrains.logs",
+                        format!("JetBrains IDE logs ({name})"),
+                        Category::AgentData,
+                        RiskTier::SafeRebuildable,
+                        child,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["agent", "jetbrains", "logs"])
+                    .with_active_processes(procs),
+                );
+            }
         }
     }
 }
@@ -2212,5 +2480,386 @@ mod tests {
                 .iter()
                 .any(|c| c.path.to_string_lossy().contains("secrets.yaml"))
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn antigravity_brain_steps_and_per_session_browser_sandbox_non_overlapping() {
+        let tmp = TempDir::new().unwrap();
+        let provider = StaticPathProvider::from_root(tmp.path());
+        let ag_root = provider.home.join(".gemini").join("antigravity");
+
+        // Recent session: root/depth-1/depth-2 are aged 15 days, ONLY depth-3 step file is fresh!
+        // Depth-3 mtime bump MUST keep this session recent (emitting T1 ephemeral subpaths, NOT T2 whole dir).
+        let active_session = ag_root.join("brain").join("active-by-step");
+        let steps_dir = active_session.join(".system_generated").join("steps");
+        let per_session_sandbox = active_session.join("browser_sandbox");
+        fs::create_dir_all(&steps_dir).unwrap();
+        fs::create_dir_all(&per_session_sandbox).unwrap();
+        let fresh_step = steps_dir.join("step-99.json");
+        fs::write(&fresh_step, b"{}").unwrap();
+        fs::write(per_session_sandbox.join("profile.tmp"), b"x").unwrap();
+
+        let fifteen_days_ago =
+            FileTime::from_system_time(SystemTime::now() - Duration::from_secs(15 * 86_400));
+        set_file_mtime(per_session_sandbox.join("profile.tmp"), fifteen_days_ago).unwrap();
+        set_file_mtime(&per_session_sandbox, fifteen_days_ago).unwrap();
+        set_file_mtime(&steps_dir, fifteen_days_ago).unwrap();
+        set_file_mtime(active_session.join(".system_generated"), fifteen_days_ago).unwrap();
+        set_file_mtime(&active_session, fifteen_days_ago).unwrap();
+
+        // Aged session with steps & browser_sandbox -> emits ONLY whole T2 session dir, ZERO overlap!
+        let aged_session = ag_root.join("brain").join("aged-with-steps");
+        let aged_steps = aged_session.join(".system_generated").join("steps");
+        let aged_sandbox = aged_session.join("browser_sandbox");
+        fs::create_dir_all(&aged_steps).unwrap();
+        fs::create_dir_all(&aged_sandbox).unwrap();
+        let old_step = aged_steps.join("step-1.json");
+        fs::write(&old_step, b"{}").unwrap();
+        set_file_mtime(&old_step, fifteen_days_ago).unwrap();
+        set_file_mtime(&aged_steps, fifteen_days_ago).unwrap();
+        set_file_mtime(aged_session.join(".system_generated"), fifteen_days_ago).unwrap();
+        set_file_mtime(&aged_sandbox, fifteen_days_ago).unwrap();
+        set_file_mtime(&aged_session, fifteen_days_ago).unwrap();
+
+        let cfg = AppConfig::default_for_provider(&provider);
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        let items = AgentDataDetector::for_os(TargetOs::MacOs).detect(&ctx);
+        let by_path = |p: &Path| items.iter().find(|c| c.path == p);
+
+        // Active session protected by depth-3 step mtime
+        assert!(by_path(&active_session).is_none());
+        assert_eq!(
+            by_path(&steps_dir).unwrap().risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            by_path(&per_session_sandbox).unwrap().risk_tier,
+            RiskTier::SafeRebuildable
+        );
+
+        // Aged session emits whole T2 dir and NEVER child steps/sandbox
+        assert_eq!(
+            by_path(&aged_session).unwrap().risk_tier,
+            RiskTier::CautionHistory
+        );
+        assert!(by_path(&aged_steps).is_none());
+        assert!(by_path(&aged_sandbox).is_none());
+    }
+
+    #[test]
+    fn vscode_insiders_vscodium_antigravity_kiro_trae_full_ide_and_home_rules() {
+        let tmp = TempDir::new().unwrap();
+        let roaming = tmp.path().join("Roaming");
+        let xdg_cfg = tmp.path().join("xdg-cfg");
+        let provider = StaticPathProvider::from_root(tmp.path())
+            .with_env("APPDATA", roaming.to_string_lossy())
+            .with_env("XDG_CONFIG_HOME", xdg_cfg.to_string_lossy());
+
+        let path_to_file_uri = |p: &Path| {
+            let normalized = p.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+            if normalized.starts_with('/') {
+                format!("file://{normalized}")
+            } else {
+                format!("file:///{normalized}")
+            }
+        };
+
+        let existing_proj = tmp.path().join("alive-repo");
+        fs::create_dir_all(&existing_proj).unwrap();
+        let missing_proj = tmp.path().join("removed-repo");
+
+        // Populate macOS IDE dirs for VS Code, VS Code Insiders, VSCodium, Antigravity, Kiro, Trae
+        let app_support = provider.home.join("Library").join("Application Support");
+        for fork in [
+            VsCodeFork::Code,
+            VsCodeFork::CodeInsiders,
+            VsCodeFork::VSCodium,
+            VsCodeFork::Antigravity,
+            VsCodeFork::Kiro,
+            VsCodeFork::Trae,
+        ] {
+            let ide = app_support.join(fork.dir_name());
+            fs::create_dir_all(ide.join("GPUCache")).unwrap();
+            let orphan_ws = ide.join("User").join("workspaceStorage").join("h-orphan");
+            let active_ws = ide.join("User").join("workspaceStorage").join("h-active");
+            fs::create_dir_all(&orphan_ws).unwrap();
+            fs::create_dir_all(&active_ws).unwrap();
+            fs::write(
+                orphan_ws.join("workspace.json"),
+                serde_json::json!({ "folder": path_to_file_uri(&missing_proj) }).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                active_ws.join("workspace.json"),
+                serde_json::json!({ "folder": path_to_file_uri(&existing_proj) }).to_string(),
+            )
+            .unwrap();
+            let global_storage = ide.join("User").join("globalStorage");
+            fs::create_dir_all(&global_storage).unwrap();
+            fs::write(global_storage.join("state.vscdb"), vec![1u8; 2048]).unwrap();
+        }
+
+        // Home agent data dirs for ~/.kiro & ~/.trae + protected configs
+        let kiro_home = provider.home.join(".kiro");
+        fs::create_dir_all(kiro_home.join("logs")).unwrap();
+        fs::create_dir_all(kiro_home.join("sessions")).unwrap();
+        fs::create_dir_all(kiro_home.join("steering")).unwrap();
+        fs::write(kiro_home.join("settings.json"), b"{}").unwrap();
+
+        let trae_home = provider.home.join(".trae");
+        fs::create_dir_all(trae_home.join("cache")).unwrap();
+        fs::create_dir_all(trae_home.join("projects")).unwrap();
+        fs::write(trae_home.join("mcp.json"), b"{}").unwrap();
+
+        let cfg = AppConfig::default_for_provider(&provider);
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        let items = AgentDataDetector::for_os(TargetOs::MacOs).detect(&ctx);
+        for fork in [
+            VsCodeFork::Code,
+            VsCodeFork::CodeInsiders,
+            VsCodeFork::VSCodium,
+            VsCodeFork::Antigravity,
+            VsCodeFork::Kiro,
+            VsCodeFork::Trae,
+        ] {
+            let ide = app_support.join(fork.dir_name());
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|c| c.path == ide.join("GPUCache"))
+                    .unwrap()
+                    .risk_tier,
+                RiskTier::SafeRebuildable
+            );
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|c| c.path == ide.join("User").join("workspaceStorage").join("h-orphan"))
+                    .unwrap()
+                    .risk_tier,
+                RiskTier::SafeRebuildable
+            );
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|c| c.path == ide.join("User").join("workspaceStorage").join("h-active"))
+                    .unwrap()
+                    .risk_tier,
+                RiskTier::CautionHistory
+            );
+            let db = items
+                .iter()
+                .find(|c| c.path == ide.join("User").join("globalStorage").join("state.vscdb"))
+                .unwrap();
+            assert_eq!(db.risk_tier, RiskTier::HighRiskExternal);
+            assert_eq!(
+                db.strategy,
+                CleanStrategy::VacuumOffline {
+                    guidance_key: "sqlite_vacuum_offline".to_string()
+                }
+            );
+            assert_eq!(db.precomputed_size.unwrap().reclaimable_now_bytes, 0);
+        }
+
+        // Kiro & Trae home data discovered while protecting configs/steering
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == kiro_home.join("logs"))
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == kiro_home.join("sessions"))
+                .unwrap()
+                .risk_tier,
+            RiskTier::CautionHistory
+        );
+        assert!(!items.iter().any(|c| c.path == kiro_home.join("steering")));
+        assert!(
+            !items
+                .iter()
+                .any(|c| c.path == kiro_home.join("settings.json"))
+        );
+
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == trae_home.join("cache"))
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == trae_home.join("projects"))
+                .unwrap()
+                .risk_tier,
+            RiskTier::CautionHistory
+        );
+        assert!(!items.iter().any(|c| c.path == trae_home.join("mcp.json")));
+
+        // Verify Windows & Linux Kiro/Trae paths resolve too
+        let win_kiro = roaming.join("Kiro").join("Cache");
+        fs::create_dir_all(&win_kiro).unwrap();
+        let win_items = AgentDataDetector::for_os(TargetOs::Windows).detect(&ctx);
+        assert!(win_items.iter().any(|c| c.path == win_kiro));
+
+        let lin_trae = xdg_cfg.join("Trae").join("Cache");
+        fs::create_dir_all(&lin_trae).unwrap();
+        let lin_items = AgentDataDetector::for_os(TargetOs::Linux).detect(&ctx);
+        assert!(lin_items.iter().any(|c| c.path == lin_trae));
+    }
+
+    #[test]
+    fn gemini_cli_tmp_discovered_while_protecting_oauth_and_settings() {
+        let tmp = TempDir::new().unwrap();
+        let provider = StaticPathProvider::from_root(tmp.path());
+        let gemini_dir = provider.home.join(".gemini");
+        let gemini_tmp = gemini_dir.join("tmp");
+        fs::create_dir_all(&gemini_tmp).unwrap();
+        fs::write(gemini_tmp.join("session.tmp"), b"scratch").unwrap();
+        fs::write(gemini_dir.join("settings.json"), b"{}").unwrap();
+        fs::write(gemini_dir.join("oauth_creds.json"), b"{\"token\":\"x\"}").unwrap();
+        fs::write(gemini_dir.join("GEMINI.md"), b"# user rules").unwrap();
+
+        let cfg = AppConfig::default_for_provider(&provider);
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        let items = AgentDataDetector::for_os(TargetOs::MacOs).detect(&ctx);
+        let tmp_item = items.iter().find(|c| c.path == gemini_tmp).unwrap();
+        assert_eq!(tmp_item.rule_id, "agent.gemini_cli.tmp");
+        assert_eq!(tmp_item.risk_tier, RiskTier::SafeRebuildable);
+
+        assert!(!items.iter().any(|c| c.path == gemini_dir));
+        assert!(
+            !items
+                .iter()
+                .any(|c| c.path == gemini_dir.join("settings.json"))
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|c| c.path == gemini_dir.join("oauth_creds.json"))
+        );
+        assert!(!items.iter().any(|c| c.path == gemini_dir.join("GEMINI.md")));
+    }
+
+    #[test]
+    fn jetbrains_caches_and_logs_discovered_cross_os_protecting_config_and_win_toolbox() {
+        let tmp = TempDir::new().unwrap();
+        let local_app = tmp.path().join("LocalAppData");
+        let roaming = tmp.path().join("Roaming");
+        let xdg_cache = tmp.path().join("xdg-cache");
+        let xdg_config = tmp.path().join("xdg-config");
+        let provider = StaticPathProvider::from_root(tmp.path())
+            .with_env("LOCALAPPDATA", local_app.to_string_lossy())
+            .with_env("APPDATA", roaming.to_string_lossy())
+            .with_env("XDG_CACHE_HOME", xdg_cache.to_string_lossy())
+            .with_env("XDG_CONFIG_HOME", xdg_config.to_string_lossy());
+
+        // macOS
+        let mac_cache = provider
+            .home
+            .join("Library")
+            .join("Caches")
+            .join("JetBrains")
+            .join("RustRover2025.1");
+        let mac_logs = provider
+            .home
+            .join("Library")
+            .join("Logs")
+            .join("JetBrains")
+            .join("RustRover2025.1");
+        let mac_cfg = provider
+            .home
+            .join("Library")
+            .join("Application Support")
+            .join("JetBrains")
+            .join("RustRover2025.1");
+        fs::create_dir_all(&mac_cache).unwrap();
+        fs::create_dir_all(&mac_logs).unwrap();
+        fs::create_dir_all(&mac_cfg).unwrap();
+
+        // Windows
+        let win_idea = local_app.join("JetBrains").join("IntelliJIdea2025.1");
+        let win_toolbox_apps = local_app.join("JetBrains").join("Toolbox").join("apps");
+        let win_toolbox_cache = local_app.join("JetBrains").join("Toolbox").join("cache");
+        let win_cfg = roaming
+            .join("JetBrains")
+            .join("IntelliJIdea2025.1")
+            .join("options");
+        fs::create_dir_all(&win_idea).unwrap();
+        fs::create_dir_all(&win_toolbox_apps).unwrap();
+        fs::create_dir_all(&win_toolbox_cache).unwrap();
+        fs::create_dir_all(&win_cfg).unwrap();
+
+        // Linux
+        let lin_pycharm = xdg_cache.join("JetBrains").join("PyCharm2025.1");
+        let lin_cfg = xdg_config.join("JetBrains").join("PyCharm2025.1");
+        fs::create_dir_all(&lin_pycharm).unwrap();
+        fs::create_dir_all(&lin_cfg).unwrap();
+
+        let cfg = AppConfig::default_for_provider(&provider);
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        let mac_items = AgentDataDetector::for_os(TargetOs::MacOs).detect(&ctx);
+        assert!(
+            mac_items
+                .iter()
+                .any(|c| c.path == mac_cache && c.risk_tier == RiskTier::SafeRebuildable)
+        );
+        assert!(
+            mac_items
+                .iter()
+                .any(|c| c.path == mac_logs && c.risk_tier == RiskTier::SafeRebuildable)
+        );
+        assert!(!mac_items.iter().any(|c| c.path == mac_cfg));
+
+        let win_items = AgentDataDetector::for_os(TargetOs::Windows).detect(&ctx);
+        assert!(
+            win_items
+                .iter()
+                .any(|c| c.path == win_idea && c.risk_tier == RiskTier::SafeRebuildable)
+        );
+        assert!(win_items.iter().any(|c| c.path == win_toolbox_cache));
+        assert!(
+            !win_items
+                .iter()
+                .any(|c| c.path == local_app.join("JetBrains").join("Toolbox"))
+        );
+        assert!(!win_items.iter().any(|c| c.path == win_toolbox_apps));
+        assert!(
+            !win_items
+                .iter()
+                .any(|c| c.path == roaming.join("JetBrains").join("IntelliJIdea2025.1"))
+        );
+
+        let lin_items = AgentDataDetector::for_os(TargetOs::Linux).detect(&ctx);
+        assert!(
+            lin_items
+                .iter()
+                .any(|c| c.path == lin_pycharm && c.risk_tier == RiskTier::SafeRebuildable)
+        );
+        assert!(!lin_items.iter().any(|c| c.path == lin_cfg));
     }
 }

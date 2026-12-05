@@ -2,6 +2,7 @@
 
 mod output;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -11,17 +12,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use cleaner_core::{
     AppConfig, CallbackSink, Category, CleanStrategy, DeleteMode, DiscoveryContext, MountGuard,
-    NoopSink, PathProvider, PlanManifest, RealPathProvider, RiskTier, ScanCoordinator, ScanEvent,
-    ScanOptions, ScanProgressSink, ScanReport, SystemClock,
+    NoopSink, PathProvider, PlanManifest, PresetId, RealPathProvider, RiskTier, ScanCoordinator,
+    ScanEvent, ScanOptions, ScanProgressSink, ScanReport, SystemClock, inspect_item_children,
+    preset_by_id, recompute_report_aggregates_with_inodes,
 };
 use cleaner_rules::RuleRegistry;
 use cleaner_safety::{AuditJournal, DefaultSafetyEvaluator, PlanBuilder, PlanExecutor, run_doctor};
 use tracing_subscriber::EnvFilter;
 
-use crate::output::{CleanDryRunJson, WhitelistJson, WhitelistMutationJson};
+use crate::output::{CleanDryRunJson, ColorMode, Palette, WhitelistJson, WhitelistMutationJson};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,6 +41,14 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     journal: Option<PathBuf>,
 
+    /// Control ANSI color output (`auto`, `always`, `never`).
+    #[arg(long, global = true, value_enum, default_value_t = CliColorChoice::Auto)]
+    color: CliColorChoice,
+
+    /// Disable ANSI color output (overrides `--color` and `CLICOLOR_FORCE`).
+    #[arg(long = "no-color", global = true)]
+    no_color: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -48,6 +59,10 @@ enum Commands {
     Scan(ScanArgs),
     /// Preview (dry-run by default) or execute a tamper-evident cleanup plan.
     Clean(CleanArgs),
+    /// Inspect the largest immediate children inside a directory or file (read-only).
+    Inspect(InspectArgs),
+    /// Display cumulative lifetime disk space savings computed from the audit journal.
+    Stats(StatsArgs),
     /// Manage protected whitelist paths and glob patterns.
     Whitelist(WhitelistArgs),
     /// Display recent cleanup and undo audit journal entries.
@@ -56,6 +71,25 @@ enum Commands {
     Undo(UndoArgs),
     /// Inspect OS permissions, external CLI tools, disk volumes, and platform advisories.
     Doctor(DoctorArgs),
+    /// Generate shell completion scripts for zsh, bash, fish, powershell, or elvish.
+    Completions(CompletionsArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+impl From<CliColorChoice> for ColorMode {
+    fn from(value: CliColorChoice) -> Self {
+        match value {
+            CliColorChoice::Auto => ColorMode::Auto,
+            CliColorChoice::Always => ColorMode::Always,
+            CliColorChoice::Never => ColorMode::Never,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -82,6 +116,29 @@ impl From<CliCategory> for Category {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliPreset {
+    #[value(name = "safe-quick")]
+    SafeQuick,
+    #[value(name = "ai-media-logs")]
+    AiMediaLogs,
+    #[value(name = "stale-builds")]
+    StaleBuilds,
+    #[value(name = "deep-caches")]
+    DeepCaches,
+}
+
+impl From<CliPreset> for PresetId {
+    fn from(value: CliPreset) -> Self {
+        match value {
+            CliPreset::SafeQuick => PresetId::SafeQuick,
+            CliPreset::AiMediaLogs => PresetId::AiMediaLogs,
+            CliPreset::StaleBuilds => PresetId::StaleBuilds,
+            CliPreset::DeepCaches => PresetId::DeepCaches,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliDeleteMode {
     Trash,
     Permanent,
@@ -96,11 +153,41 @@ impl From<CliDeleteMode> for DeleteMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliShell {
+    #[value(name = "zsh")]
+    Zsh,
+    #[value(name = "bash")]
+    Bash,
+    #[value(name = "fish")]
+    Fish,
+    #[value(name = "powershell")]
+    PowerShell,
+    #[value(name = "elvish")]
+    Elvish,
+}
+
+impl From<CliShell> for Shell {
+    fn from(value: CliShell) -> Self {
+        match value {
+            CliShell::Zsh => Shell::Zsh,
+            CliShell::Bash => Shell::Bash,
+            CliShell::Fish => Shell::Fish,
+            CliShell::PowerShell => Shell::PowerShell,
+            CliShell::Elvish => Shell::Elvish,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct ScanArgs {
     /// Filter scan to one or more categories (repeatable).
     #[arg(long = "category", value_enum, value_delimiter = ',')]
     categories: Vec<CliCategory>,
+
+    /// Filter displayed and planned items using a built-in Quick Cleanup Preset.
+    #[arg(long, value_enum)]
+    preset: Option<CliPreset>,
 
     /// Override workspace scan root directory (repeatable).
     #[arg(long = "root", value_name = "PATH")]
@@ -150,6 +237,28 @@ struct CleanArgs {
     i_understand_permanent: bool,
 
     /// Emit machine-readable JSON to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct InspectArgs {
+    /// Filesystem directory or file path to inspect (read-only, bounded).
+    #[arg(value_name = "PATH")]
+    path: PathBuf,
+
+    /// Maximum number of largest immediate children to display (clamped 1..=50).
+    #[arg(long, default_value_t = 15)]
+    limit: usize,
+
+    /// Emit machine-readable JSON (`ItemChildrenReport`) to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct StatsArgs {
+    /// Emit machine-readable JSON (`SavingsStats`) to stdout.
     #[arg(long)]
     json: bool,
 }
@@ -220,6 +329,13 @@ struct DoctorArgs {
     json: bool,
 }
 
+#[derive(Debug, Args)]
+struct CompletionsArgs {
+    /// Target shell to generate completions for (`zsh`, `bash`, `fish`, `powershell`, `elvish`).
+    #[arg(value_enum)]
+    shell: CliShell,
+}
+
 fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
@@ -245,14 +361,18 @@ fn init_tracing() {
 fn run(cli: Cli) -> Result<ExitCode> {
     let config_override = cli.config.as_deref();
     let journal_override = cli.journal.as_deref();
+    let palette = Palette::resolve(ColorMode::from(cli.color), cli.no_color);
 
     match cli.command {
-        Commands::Scan(args) => cmd_scan(args, config_override),
-        Commands::Clean(args) => cmd_clean(args, config_override, journal_override),
-        Commands::Whitelist(args) => cmd_whitelist(args, config_override),
-        Commands::History(args) => cmd_history(args, journal_override),
-        Commands::Undo(args) => cmd_undo(args, journal_override),
-        Commands::Doctor(args) => cmd_doctor(args, config_override),
+        Commands::Scan(args) => cmd_scan(args, config_override, palette),
+        Commands::Clean(args) => cmd_clean(args, config_override, journal_override, palette),
+        Commands::Inspect(args) => cmd_inspect(args, palette),
+        Commands::Stats(args) => cmd_stats(args, journal_override, palette),
+        Commands::Whitelist(args) => cmd_whitelist(args, config_override, palette),
+        Commands::History(args) => cmd_history(args, journal_override, palette),
+        Commands::Undo(args) => cmd_undo(args, journal_override, palette),
+        Commands::Doctor(args) => cmd_doctor(args, config_override, palette),
+        Commands::Completions(args) => cmd_completions(args),
     }
 }
 
@@ -285,7 +405,16 @@ fn open_journal(journal_override: Option<&Path>) -> Result<AuditJournal> {
     }
 }
 
-fn cmd_scan(args: ScanArgs, config_override: Option<&Path>) -> Result<ExitCode> {
+fn preset_category_filter(preset: PresetId) -> Option<Vec<Category>> {
+    match preset {
+        PresetId::SafeQuick => None,
+        PresetId::AiMediaLogs => Some(vec![Category::AgentData]),
+        PresetId::StaleBuilds => Some(vec![Category::ProjectBuilds]),
+        PresetId::DeepCaches => Some(vec![Category::ModelsDocker]),
+    }
+}
+
+fn cmd_scan(args: ScanArgs, config_override: Option<&Path>, palette: Palette) -> Result<ExitCode> {
     let base_config = load_config(config_override)?;
     let paths = RealPathProvider;
 
@@ -298,18 +427,21 @@ fn cmd_scan(args: ScanArgs, config_override: Option<&Path>) -> Result<ExitCode> 
         effective_config.sanitize_scan_roots(paths.home_dir().as_deref());
     }
 
+    let preset_id = args.preset.map(PresetId::from);
+    let categories = if !args.categories.is_empty() {
+        Some(
+            args.categories
+                .iter()
+                .copied()
+                .map(Category::from)
+                .collect(),
+        )
+    } else {
+        preset_id.and_then(preset_category_filter)
+    };
+
     let options = ScanOptions {
-        categories: if args.categories.is_empty() {
-            None
-        } else {
-            Some(
-                args.categories
-                    .iter()
-                    .copied()
-                    .map(Category::from)
-                    .collect(),
-            )
-        },
+        categories,
         roots: if args.roots.is_empty() {
             None
         } else {
@@ -333,7 +465,7 @@ fn cmd_scan(args: ScanArgs, config_override: Option<&Path>) -> Result<ExitCode> 
 
     let sink = build_progress_sink(args.json);
     let candidates = registry.discover_all(&ctx);
-    let report = ScanCoordinator::run(
+    let run_output = ScanCoordinator::run_with_inodes(
         candidates,
         &options,
         &effective_config,
@@ -345,10 +477,27 @@ fn cmd_scan(args: ScanArgs, config_override: Option<&Path>) -> Result<ExitCode> 
         &mount_guard,
     )
     .context("scan failed")?;
+    let mut report = run_output.report;
+    let item_inode_refs = run_output.item_inode_refs;
+
+    let preset_selected_ids = if let Some(pid) = preset_id {
+        let summary = preset_by_id(&report, pid);
+        let matched: HashSet<&str> = summary.item_ids.iter().map(String::as_str).collect();
+        report
+            .items
+            .retain(|item| matched.contains(item.id.as_str()));
+        recompute_report_aggregates_with_inodes(&mut report, &item_inode_refs);
+        Some(summary.item_ids)
+    } else {
+        None
+    };
 
     let mut written_plan: Option<(PathBuf, PlanManifest)> = None;
     if let Some(ref plan_path) = args.plan {
-        let selected_ids = select_plan_item_ids(&report, args.include_caution);
+        let selected_ids = match preset_selected_ids {
+            Some(ids) => ids,
+            None => select_plan_item_ids(&report, args.include_caution),
+        };
         let delete_mode = DeleteMode::from(args.mode);
         let manifest = PlanBuilder::build_plan(
             &report,
@@ -365,7 +514,10 @@ fn cmd_scan(args: ScanArgs, config_override: Option<&Path>) -> Result<ExitCode> 
     if args.json {
         println!("{}", output::render_json(&report)?);
     } else {
-        print!("{}", output::render_scan_report(&report));
+        print!(
+            "{}",
+            output::render_scan_report(&report, preset_id, palette)
+        );
         if let Some((plan_path, manifest)) = written_plan {
             println!();
             println!(
@@ -436,6 +588,7 @@ fn cmd_clean(
     args: CleanArgs,
     config_override: Option<&Path>,
     journal_override: Option<&Path>,
+    palette: Palette,
 ) -> Result<ExitCode> {
     let raw = fs::read_to_string(&args.plan)
         .with_context(|| format!("failed to read plan file '{}'", args.plan.display()))?;
@@ -475,7 +628,7 @@ fn cmd_clean(
             };
             println!("{}", output::render_json(&payload)?);
         } else {
-            print!("{}", output::render_dry_run_preview(&plan));
+            print!("{}", output::render_dry_run_preview(&plan, palette));
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -493,7 +646,7 @@ fn cmd_clean(
     if args.json {
         println!("{}", output::render_json(&report)?);
     } else {
-        print!("{}", output::render_execution_report(&report));
+        print!("{}", output::render_execution_report(&report, palette));
     }
 
     if report.failed_count > 0 {
@@ -501,6 +654,49 @@ fn cmd_clean(
     } else {
         Ok(ExitCode::SUCCESS)
     }
+}
+
+fn cmd_inspect(args: InspectArgs, palette: Palette) -> Result<ExitCode> {
+    let report = inspect_item_children(&args.path, args.limit)
+        .with_context(|| format!("failed to inspect '{}'", args.path.display()))?;
+
+    if args.json {
+        println!("{}", output::render_json(&report)?);
+    } else {
+        print!(
+            "{}",
+            output::render_inspect_report(&args.path, &report, palette)
+        );
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_stats(
+    args: StatsArgs,
+    journal_override: Option<&Path>,
+    palette: Palette,
+) -> Result<ExitCode> {
+    let journal = open_journal(journal_override)?;
+    let stats = journal
+        .compute_savings_stats()
+        .context("failed to compute savings statistics from audit journal")?;
+
+    if args.json {
+        println!("{}", output::render_json(&stats)?);
+    } else {
+        print!("{}", output::render_savings_stats(&stats, palette));
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_completions(args: CompletionsArgs) -> Result<ExitCode> {
+    let mut cmd = Cli::command();
+    let bin_name = cmd.get_name().to_string();
+    let shell = Shell::from(args.shell);
+    clap_complete::generate(shell, &mut cmd, bin_name, &mut io::stdout());
+    Ok(ExitCode::SUCCESS)
 }
 
 fn plan_requires_permanent(plan: &PlanManifest) -> bool {
@@ -551,7 +747,11 @@ fn validate_permanent_flags(
     Ok(())
 }
 
-fn cmd_whitelist(args: WhitelistArgs, config_override: Option<&Path>) -> Result<ExitCode> {
+fn cmd_whitelist(
+    args: WhitelistArgs,
+    config_override: Option<&Path>,
+    palette: Palette,
+) -> Result<ExitCode> {
     let mut config = load_config(config_override)?;
 
     match args.action {
@@ -565,7 +765,11 @@ fn cmd_whitelist(args: WhitelistArgs, config_override: Option<&Path>) -> Result<
             } else {
                 print!(
                     "{}",
-                    output::render_whitelist(&config.whitelist_paths, &config.whitelist_globs)
+                    output::render_whitelist(
+                        &config.whitelist_paths,
+                        &config.whitelist_globs,
+                        palette
+                    )
                 );
             }
         }
@@ -680,7 +884,11 @@ fn cmd_whitelist(args: WhitelistArgs, config_override: Option<&Path>) -> Result<
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_history(args: HistoryArgs, journal_override: Option<&Path>) -> Result<ExitCode> {
+fn cmd_history(
+    args: HistoryArgs,
+    journal_override: Option<&Path>,
+    palette: Palette,
+) -> Result<ExitCode> {
     let journal = open_journal(journal_override)?;
     let entries = journal
         .read_history(args.limit)
@@ -689,13 +897,13 @@ fn cmd_history(args: HistoryArgs, journal_override: Option<&Path>) -> Result<Exi
     if args.json {
         println!("{}", output::render_json(&entries)?);
     } else {
-        print!("{}", output::render_history(&entries));
+        print!("{}", output::render_history(&entries, palette));
     }
 
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_undo(args: UndoArgs, journal_override: Option<&Path>) -> Result<ExitCode> {
+fn cmd_undo(args: UndoArgs, journal_override: Option<&Path>, palette: Palette) -> Result<ExitCode> {
     let journal = open_journal(journal_override)?;
     let report = journal
         .undo_run(&args.run_id)
@@ -704,7 +912,10 @@ fn cmd_undo(args: UndoArgs, journal_override: Option<&Path>) -> Result<ExitCode>
     if args.json {
         println!("{}", output::render_json(&report)?);
     } else {
-        print!("{}", output::render_undo_report(&args.run_id, &report));
+        print!(
+            "{}",
+            output::render_undo_report(&args.run_id, &report, palette)
+        );
     }
 
     if report.failed_count > 0 {
@@ -714,14 +925,18 @@ fn cmd_undo(args: UndoArgs, journal_override: Option<&Path>) -> Result<ExitCode>
     }
 }
 
-fn cmd_doctor(args: DoctorArgs, config_override: Option<&Path>) -> Result<ExitCode> {
+fn cmd_doctor(
+    args: DoctorArgs,
+    config_override: Option<&Path>,
+    palette: Palette,
+) -> Result<ExitCode> {
     let config = load_config(config_override)?;
     let report = run_doctor(&config);
 
     if args.json {
         println!("{}", output::render_json(&report)?);
     } else {
-        print!("{}", output::render_doctor_report(&report));
+        print!("{}", output::render_doctor_report(&report, palette));
     }
 
     Ok(ExitCode::SUCCESS)
@@ -751,6 +966,8 @@ fn build_progress_sink(json: bool) -> Box<dyn ScanProgressSink> {
             scanned_entries,
             found_items,
             current_path,
+            found_reclaimable_bytes,
+            ..
         } => {
             if !is_tty {
                 return;
@@ -761,11 +978,12 @@ fn build_progress_sink(json: bool) -> Box<dyn ScanProgressSink> {
                 }
                 *last = Instant::now();
             }
-            let short = output::middle_truncate(&current_path, 48);
+            let short = output::middle_truncate(&current_path, 44);
+            let reclaimable = output::format_bytes(found_reclaimable_bytes);
             let mut err = io::stderr().lock();
             let _ = write!(
                 err,
-                "\r\x1b[2KScanning... {found_items} item(s), {scanned_entries} entries | {short}"
+                "\r\x1b[2KScanning... {found_items} item(s) ({reclaimable}), {scanned_entries} entries | {short}"
             );
             let _ = err.flush();
         }
@@ -836,11 +1054,15 @@ mod tests {
             "/tmp/cfg.toml",
             "--journal",
             "/tmp/j.jsonl",
+            "--color",
+            "always",
             "scan",
             "--category",
             "project-builds",
             "--category",
             "tool-caches",
+            "--preset",
+            "safe-quick",
             "--root",
             "/tmp/ws",
             "--active-days",
@@ -856,12 +1078,15 @@ mod tests {
 
         assert_eq!(cli.config, Some(PathBuf::from("/tmp/cfg.toml")));
         assert_eq!(cli.journal, Some(PathBuf::from("/tmp/j.jsonl")));
+        assert_eq!(cli.color, CliColorChoice::Always);
+        assert!(!cli.no_color);
         match cli.command {
             Commands::Scan(args) => {
                 assert_eq!(
                     args.categories,
                     vec![CliCategory::ProjectBuilds, CliCategory::ToolCaches]
                 );
+                assert_eq!(args.preset, Some(CliPreset::SafeQuick));
                 assert_eq!(args.roots, vec![PathBuf::from("/tmp/ws")]);
                 assert_eq!(args.active_days, Some(14));
                 assert!(args.json);
@@ -870,6 +1095,66 @@ mod tests {
                 assert_eq!(args.mode, CliDeleteMode::Permanent);
             }
             _ => panic!("expected scan command"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_completions_inspect_stats_presets_and_color_flags() {
+        for (shell_arg, expected) in [
+            ("zsh", CliShell::Zsh),
+            ("bash", CliShell::Bash),
+            ("fish", CliShell::Fish),
+            ("powershell", CliShell::PowerShell),
+            ("elvish", CliShell::Elvish),
+        ] {
+            let cli = Cli::try_parse_from(["agent-sweep", "completions", shell_arg])
+                .expect("completions shell should parse");
+            match cli.command {
+                Commands::Completions(args) => assert_eq!(args.shell, expected),
+                _ => panic!("expected completions command"),
+            }
+        }
+
+        let inspect_cli = Cli::try_parse_from([
+            "agent-sweep",
+            "--no-color",
+            "inspect",
+            "/tmp/example",
+            "--limit",
+            "10",
+            "--json",
+        ])
+        .expect("inspect flags should parse");
+        assert!(inspect_cli.no_color);
+        match inspect_cli.command {
+            Commands::Inspect(args) => {
+                assert_eq!(args.path, PathBuf::from("/tmp/example"));
+                assert_eq!(args.limit, 10);
+                assert!(args.json);
+            }
+            _ => panic!("expected inspect command"),
+        }
+
+        let stats_cli = Cli::try_parse_from(["agent-sweep", "stats", "--json", "--color", "never"])
+            .expect("stats flags should parse");
+        assert_eq!(stats_cli.color, CliColorChoice::Never);
+        match stats_cli.command {
+            Commands::Stats(args) => assert!(args.json),
+            _ => panic!("expected stats command"),
+        }
+
+        for (preset_arg, expected) in [
+            ("safe-quick", PresetId::SafeQuick),
+            ("ai-media-logs", PresetId::AiMediaLogs),
+            ("stale-builds", PresetId::StaleBuilds),
+            ("deep-caches", PresetId::DeepCaches),
+        ] {
+            let cli = Cli::try_parse_from(["agent-sweep", "scan", "--preset", preset_arg])
+                .expect("preset should parse");
+            match cli.command {
+                Commands::Scan(args) => assert_eq!(args.preset.map(PresetId::from), Some(expected)),
+                _ => panic!("expected scan command"),
+            }
         }
     }
 }

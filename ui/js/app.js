@@ -3,11 +3,13 @@ import { initI18n, setLanguage, applyStaticTranslations, t, formatSafetyReason }
 import {
   escapeHtml,
   formatBytes,
+  splitFormattedBytes,
   formatCount,
   formatDuration,
   formatRelativeTime,
   middleEllipsis
 } from './format.js';
+import { renderIcon } from './icons.js';
 import {
   getState,
   setState,
@@ -15,17 +17,89 @@ import {
   computeSelectionMetrics,
   selectSafeT1Items,
   clearSelection,
+  setSelectedIds,
   setFilters
 } from './state.js';
 import * as ipc from './ipc.js';
 import { renderDashboard } from './views/dashboard.js';
 import { renderTreemap, cleanupTreemapObservers } from './views/treemap.js';
-import { renderList } from './views/list.js';
+import { renderList, cleanupListObservers } from './views/list.js';
 import { renderPreviewDrawer } from './views/preview.js';
+import { renderInspectorDrawer } from './views/inspector.js';
+import {
+  initCommandPalette,
+  openCommandPalette,
+  closeCommandPalette,
+  toggleCommandPalette,
+  isCommandPaletteOpen,
+  resolveGlobalShortcut
+} from './views/commandPalette.js';
 import { renderSettings, renderHistory } from './views/settings.js';
 
 const mediaDark = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+const isMacPlatform =
+  typeof navigator !== 'undefined' && /mac|darwin/i.test(navigator.platform || navigator.userAgent || '');
 let popoverAnchor = null;
+
+function hydrateShellIcons() {
+  document.querySelectorAll('[data-shell-icon]').forEach((slot) => {
+    const iconName = slot.getAttribute('data-shell-icon');
+    if (iconName) {
+      slot.innerHTML = renderIcon(iconName);
+    }
+  });
+  const kbd = document.getElementById('cmdk-shortcut-kbd');
+  if (kbd) {
+    kbd.textContent = isMacPlatform ? '⌘K' : 'Ctrl K';
+  }
+}
+
+function syncDrawerOpenState() {
+  const state = getState();
+  const previewEl = document.getElementById('preview-drawer');
+  const inspectorEl = document.getElementById('inspector-drawer');
+  const isPreviewOpen = Boolean(
+    state.drawer?.open || (previewEl && !previewEl.classList.contains('hidden'))
+  );
+  const isInspectorOpen = Boolean(
+    state.inspector?.open || (inspectorEl && !inspectorEl.classList.contains('hidden'))
+  );
+  document.body.classList.toggle('drawer-open', isPreviewOpen || isInspectorOpen);
+}
+
+function observeDrawerVisibility() {
+  if (typeof MutationObserver === 'undefined') return;
+  const targets = [
+    document.getElementById('preview-drawer'),
+    document.getElementById('inspector-drawer')
+  ].filter(Boolean);
+  if (targets.length === 0) return;
+
+  const observer = new MutationObserver(() => {
+    syncDrawerOpenState();
+  });
+  for (const el of targets) {
+    observer.observe(el, { attributes: true, attributeFilter: ['class'] });
+  }
+}
+
+function triggerCommandPalette() {
+  const evt = new CustomEvent('agentsweep:open-cmdk', { cancelable: true });
+  const notHandled = window.dispatchEvent(evt);
+  if (notHandled) {
+    // Graceful pre-Iter-7 fallback: jump to Cleanup List and focus search input
+    if (getState().activeView !== 'list') {
+      appCallbacks.navigate('list');
+    }
+    requestAnimationFrame(() => {
+      const searchInput = document.getElementById('list-search-input');
+      if (searchInput) {
+        searchInput.focus();
+        searchInput.select?.();
+      }
+    });
+  }
+}
 
 // ============================================================================
 // THEME & LANGUAGE RESOLUTION
@@ -53,9 +127,27 @@ function applyTheme(preference) {
 export function showToast(message, variant = 'info', durationMs = 3600) {
   const container = document.getElementById('toast-container');
   if (!container) return;
+  const iconByVariant = {
+    success: 'checkCircle',
+    warn: 'alertTriangle',
+    error: 'xCircle',
+    info: 'info'
+  };
   const el = document.createElement('div');
   el.className = `toast toast-${variant}`;
-  el.textContent = message;
+
+  const iconWrap = document.createElement('span');
+  iconWrap.className = 'toast-icon';
+  iconWrap.setAttribute('aria-hidden', 'true');
+  iconWrap.innerHTML = renderIcon(iconByVariant[variant] || 'info', '', 15);
+
+  const textEl = document.createElement('span');
+  textEl.className = 'toast-msg';
+  textEl.textContent = message;
+
+  el.appendChild(iconWrap);
+  el.appendChild(textEl);
+
   const dismiss = () => {
     el.style.opacity = '0';
     el.style.transition = 'opacity 180ms ease-out';
@@ -102,12 +194,12 @@ function showSafetyPopover(itemId, anchorEl) {
         `;
           })
           .join('')}</ul>`
-      : `<p style="margin:0;font-size:12px;color:var(--text-secondary)">${escapeHtml(t('safety.noReasons'))}</p>`;
+      : `<p class="popover-empty">${escapeHtml(t('safety.noReasons'))}</p>`;
 
   pop.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-      <h4 class="popover-title" style="margin:0">${escapeHtml(t('safety.reasonsTitle'))}</h4>
-      <span class="safety-chip safety-${escapeHtml(status)}" style="pointer-events:none">${escapeHtml(t('safety.' + status))}</span>
+    <div class="popover-header">
+      <h4 class="popover-title popover-title-inline">${escapeHtml(t('safety.reasonsTitle'))}</h4>
+      <span class="safety-chip safety-chip-static safety-${escapeHtml(status)}">${escapeHtml(t('safety.' + status))}</span>
     </div>
     ${bodyHtml}
   `;
@@ -135,9 +227,12 @@ function updateScanProgressDom(progress) {
   const titleEl = document.getElementById('scan-progress-title');
   const statsEl = document.getElementById('scan-progress-stats');
   const pathEl = document.getElementById('scan-progress-path');
+  const liveBytesEl = document.getElementById('scan-live-bytes');
+  const catChipsEl = document.getElementById('scan-cat-chips');
   if (!strip) return;
 
   const isScanning = getState().scanStatus === 'scanning';
+  document.body.classList.toggle('is-scanning', isScanning);
   strip.classList.toggle('hidden', !isScanning);
   if (!isScanning) return;
 
@@ -148,7 +243,34 @@ function updateScanProgressDom(progress) {
     })} · ${t('scan.found', { count: formatCount(progress.foundItems || 0) })}`;
   }
   if (pathEl) {
-    pathEl.textContent = middleEllipsis(progress.currentPath || '', 64);
+    pathEl.textContent = middleEllipsis(progress.currentPath || '', 58);
+  }
+  if (liveBytesEl) {
+    const split = splitFormattedBytes(progress.foundReclaimableBytes || 0, 2);
+    liveBytesEl.innerHTML = `<span class="scan-live-num">${escapeHtml(split.value)}</span><span class="scan-live-unit">${escapeHtml(split.unit)}</span>`;
+  }
+  if (catChipsEl) {
+    const bc = progress.byCategory || {};
+    const defs = [
+      { key: 'agentData', labelKey: 'scan.radarCatAgent' },
+      { key: 'projectBuilds', labelKey: 'scan.radarCatBuilds' },
+      { key: 'toolCaches', labelKey: 'scan.radarCatCaches' },
+      { key: 'modelsDocker', labelKey: 'scan.radarCatModels' }
+    ];
+    catChipsEl.innerHTML = defs
+      .map((d) => {
+        const slot = bc[d.key] || { count: 0, bytes: 0 };
+        const activeCls = slot.count > 0 ? 'has-hits' : '';
+        return `
+          <span class="scan-cat-chip cat-${d.key} ${activeCls}">
+            <span class="cat-dot"></span>
+            <span>${escapeHtml(t(d.labelKey))}</span>
+            <span class="scan-cat-count mono tabular">${slot.count}</span>
+            ${slot.bytes > 0 ? `<span class="scan-cat-bytes mono tabular">${escapeHtml(formatBytes(slot.bytes, 1))}</span>` : ''}
+          </span>
+        `;
+      })
+      .join('');
   }
 }
 
@@ -193,43 +315,94 @@ function renderShellChrome() {
     histBadge.classList.toggle('hidden', runIds.size === 0);
   }
 
-  // Sidebar primary disk widget
+  // Sidebar primary 3-segment Disk Usage Bar (Used Non-Reclaimable / Reclaimable Emerald / Free)
   const diskCard = document.getElementById('sidebar-disk-card');
   if (diskCard) {
     const vol = doctor?.diskVolumes?.[0];
     if (vol && vol.totalBytes > 0) {
-      const used = Math.max(0, vol.totalBytes - vol.availableBytes);
-      const pct = Math.min(100, Math.round((used / vol.totalBytes) * 100));
+      const total = vol.totalBytes;
+      const avail = Math.max(0, Math.min(total, vol.availableBytes || 0));
+      const usedTotal = Math.max(0, total - avail);
+      const reclaimRaw = Math.max(0, scanReport?.totals?.reclaimableNowBytes || 0);
+      const reclaimable = Math.min(usedTotal, reclaimRaw);
+      const nonReclaimUsed = Math.max(0, usedTotal - reclaimable);
+
+      const usedTotalPct = Math.min(100, Math.round((usedTotal / total) * 100));
+      let reclaimPct = (reclaimable / total) * 100;
+      if (reclaimable > 0 && reclaimPct < 2) reclaimPct = 2;
+      let nonReclaimPct = (nonReclaimUsed / total) * 100;
+      if (nonReclaimPct + reclaimPct > 100) {
+        nonReclaimPct = Math.max(0, 100 - reclaimPct);
+      }
+
       diskCard.classList.remove('hidden');
       diskCard.innerHTML = `
         <div class="disk-widget-row">
-          <span class="disk-widget-name" title="${escapeHtml(vol.mountPoint)}">${escapeHtml(vol.name || vol.mountPoint)}</span>
-          <span class="disk-widget-free mono">${pct}%</span>
+          <span class="disk-widget-name" title="${escapeHtml(vol.mountPoint)}">
+            ${renderIcon('hardDrive', '', 13)}
+            <span>${escapeHtml(vol.name || vol.mountPoint)}</span>
+          </span>
+          <span class="disk-widget-free mono tabular">${usedTotalPct}%</span>
         </div>
-        <div class="disk-bar"><div class="disk-bar-fill" style="width:${pct}%"></div></div>
-        <div class="disk-widget-sub mono">${escapeHtml(
+        <div class="disk-bar" role="img" aria-label="${escapeHtml(
+          `${t('sidebar.diskUsed')} ${formatBytes(nonReclaimUsed)}, ${t('sidebar.diskReclaimable')} ${formatBytes(reclaimable)}, ${t('sidebar.diskFree')} ${formatBytes(avail)}`
+        )}">
+          <div class="disk-seg-used" style="width:${nonReclaimPct.toFixed(2)}%"></div>
+          ${
+            reclaimable > 0
+              ? `<div class="disk-seg-reclaimable" style="width:${reclaimPct.toFixed(2)}%"></div>`
+              : ''
+          }
+        </div>
+        ${
+          reclaimable > 0
+            ? `<div class="disk-widget-reclaim">
+                <span class="disk-reclaim-pill">
+                  <span class="disk-reclaim-dot" aria-hidden="true"></span>
+                  <span>${escapeHtml(t('sidebar.diskReclaimableSummary', { size: formatBytes(reclaimable, 1) }))}</span>
+                </span>
+              </div>`
+            : ''
+        }
+        <div class="disk-widget-sub mono tabular">${escapeHtml(
           t('settings.volumeFree', {
-            avail: formatBytes(vol.availableBytes),
-            total: formatBytes(vol.totalBytes)
+            avail: formatBytes(avail),
+            total: formatBytes(total)
           })
         )}</div>
+        <div class="disk-legend-mini">
+          <span class="disk-legend-dot"><i class="dot-used"></i>${escapeHtml(t('sidebar.diskUsed'))}</span>
+          <span class="disk-legend-dot"><i class="dot-reclaim"></i>${escapeHtml(t('sidebar.diskReclaimable'))}</span>
+          <span class="disk-legend-dot"><i class="dot-free"></i>${escapeHtml(t('sidebar.diskFree'))}</span>
+        </div>
       `;
     } else {
       diskCard.classList.add('hidden');
     }
   }
 
-  // Topbar scan button
+  // Topbar primary scan button (right side CTA)
   const scanBtn = document.getElementById('btn-scan-action');
+  const scanIcon = document.getElementById('btn-scan-icon');
   const scanLabel = document.getElementById('btn-scan-label');
   if (scanBtn && scanLabel) {
     if (scanStatus === 'scanning') {
       scanBtn.className = 'btn btn-danger-outline btn-scan';
       scanLabel.textContent = t('toolbar.cancel');
+      if (scanIcon) scanIcon.innerHTML = renderIcon('stop', '', 14);
     } else {
       scanBtn.className = 'btn btn-primary btn-scan';
       scanLabel.textContent = scanReport ? t('toolbar.rescan') : t('toolbar.scan');
+      if (scanIcon) scanIcon.innerHTML = renderIcon(scanReport ? 'rescan' : 'scan', '', 14);
     }
+  }
+
+  // Command Palette trigger accessibility label
+  const cmdkBtn = document.getElementById('btn-command-palette');
+  if (cmdkBtn) {
+    const aria = t('toolbar.cmdkAria');
+    cmdkBtn.setAttribute('aria-label', aria);
+    cmdkBtn.title = `${aria} (${isMacPlatform ? '⌘K' : 'Ctrl+K'})`;
   }
 
   // View title & last scan metadata
@@ -257,7 +430,7 @@ function renderShellChrome() {
     });
   }
 
-  // Doctor status pill
+  // Doctor status pill (with singular/plural Advisory handling)
   const docPill = document.getElementById('pill-doctor');
   const docText = document.getElementById('pill-doctor-text');
   if (docPill && docText) {
@@ -268,7 +441,11 @@ function renderShellChrome() {
       const warnCount = (doctor.notices || []).filter((n) => n.severity === 'warn').length;
       docPill.className = `toolbar-pill ${warnCount > 0 ? 'status-warn' : 'status-ok'}`;
       docText.textContent =
-        warnCount > 0 ? t('toolbar.doctorWarn', { count: warnCount }) : t('toolbar.doctorOk');
+        warnCount === 0
+          ? t('toolbar.doctorOk')
+          : warnCount === 1
+          ? t('toolbar.doctorWarnOne')
+          : t('toolbar.doctorWarn', { count: warnCount });
     }
   }
 
@@ -283,14 +460,19 @@ function renderShellChrome() {
   // Live scan progress bar
   updateScanProgressDom(state.scanProgress);
 
-  // Bottom Selection Action Bar
+  // Viewport bottom clearance on List / Treemap so floating Selection Dock never overlaps content
+  const viewportEl = document.getElementById('viewport');
+  const isDockView = activeView === 'treemap' || activeView === 'list';
+  if (viewportEl) {
+    viewportEl.classList.toggle('has-dock-space', isDockView);
+  }
+
+  // Centered Floating Glass Selection Dock (automatically hidden on Overview!)
   const selBar = document.getElementById('selection-bar');
   if (selBar) {
-    const showBar =
-      scanReport &&
-      (activeView === 'overview' || activeView === 'treemap' || activeView === 'list') &&
-      selectedIds.size > 0;
-    selBar.classList.toggle('hidden', !showBar);
+    const showBar = Boolean(scanReport && isDockView && selectedIds.size > 0);
+    selBar.classList.toggle('is-visible', showBar);
+    selBar.setAttribute('aria-hidden', showBar ? 'false' : 'true');
 
     if (showBar) {
       const metrics = computeSelectionMetrics(scanReport, selectedIds);
@@ -311,6 +493,8 @@ function renderShellChrome() {
       }
     }
   }
+
+  syncDrawerOpenState();
 }
 
 // ============================================================================
@@ -323,6 +507,9 @@ function renderActiveView() {
 
   if (activeView !== 'treemap') {
     cleanupTreemapObservers();
+  }
+  if (activeView !== 'list') {
+    cleanupListObservers();
   }
   hideSafetyPopover();
 
@@ -360,7 +547,15 @@ async function runScan() {
         scannedEntries: 0,
         foundItems: 0,
         currentPath: '',
-        skippedPermissions: 0
+        skippedPermissions: 0,
+        foundReclaimableBytes: 0,
+        foundPhysicalBytes: 0,
+        byCategory: {
+          agentData: { count: 0, bytes: 0 },
+          projectBuilds: { count: 0, bytes: 0 },
+          toolCaches: { count: 0, bytes: 0 },
+          modelsDocker: { count: 0, bytes: 0 }
+        }
       }
     },
     'scan-start'
@@ -377,13 +572,45 @@ async function runScan() {
     const report = await ipc.startScan({
       options,
       onEvent: (evt) => {
-        if (evt.event === 'progress') {
+        if (evt.event === 'itemFound' && evt.item) {
+          const cur = getState().scanProgress;
+          const item = evt.item;
+          const cat = item.category || 'toolCaches';
+          const reclaim = item.size?.reclaimableNowBytes || 0;
+          const physical = item.size?.physicalBytes || 0;
+          const prevSlot = cur.byCategory?.[cat] || { count: 0, bytes: 0 };
+          const nextByCategory = {
+            ...(cur.byCategory || {}),
+            [cat]: {
+              count: prevSlot.count + 1,
+              bytes: prevSlot.bytes + (reclaim > 0 ? reclaim : physical)
+            }
+          };
+          const next = {
+            ...cur,
+            foundItems: Math.max(cur.foundItems || 0, Object.values(nextByCategory).reduce((a, b) => a + b.count, 0)),
+            foundReclaimableBytes: (cur.foundReclaimableBytes || 0) + reclaim,
+            foundPhysicalBytes: (cur.foundPhysicalBytes || 0) + physical,
+            currentPath: item.displayPath || item.path || cur.currentPath,
+            byCategory: nextByCategory
+          };
+          getState().scanProgress = next;
+          updateScanProgressDom(next);
+        } else if (evt.event === 'progress') {
           const cur = getState().scanProgress;
           const next = {
             ...cur,
-            scannedEntries: evt.scannedEntries,
-            foundItems: evt.foundItems,
-            currentPath: evt.currentPath
+            scannedEntries: Math.max(cur.scannedEntries || 0, evt.scannedEntries || 0),
+            foundItems: Math.max(cur.foundItems || 0, evt.foundItems || 0),
+            currentPath: evt.currentPath || cur.currentPath,
+            foundReclaimableBytes:
+              evt.foundReclaimableBytes !== null && evt.foundReclaimableBytes !== undefined
+                ? Math.max(cur.foundReclaimableBytes || 0, evt.foundReclaimableBytes)
+                : cur.foundReclaimableBytes || 0,
+            foundPhysicalBytes:
+              evt.foundPhysicalBytes !== null && evt.foundPhysicalBytes !== undefined
+                ? Math.max(cur.foundPhysicalBytes || 0, evt.foundPhysicalBytes)
+                : cur.foundPhysicalBytes || 0
           };
           getState().scanProgress = next;
           updateScanProgressDom(next);
@@ -404,10 +631,13 @@ async function runScan() {
       {
         scanStatus: 'ready',
         scanReport: report,
-        selectedIds: defaultSelected
+        selectedIds: defaultSelected,
+        presets: ipc.computePresetsFromItems(report.items || [])
       },
       'scan-complete'
     );
+
+    refreshPresets(report.items || []);
 
     showToast(
       t('scan.completedToast', {
@@ -433,6 +663,10 @@ async function openPreview(mode = 'trash') {
 
   setState(
     {
+      inspector: {
+        ...getState().inspector,
+        open: false
+      },
       drawer: {
         open: true,
         mode,
@@ -488,6 +722,81 @@ function closePreview() {
   );
 }
 
+let inspectorReqSeq = 0;
+
+async function openInspector(itemOrId) {
+  const state = getState();
+  const item =
+    typeof itemOrId === 'string'
+      ? (state.scanReport?.items || []).find((i) => i.id === itemOrId)
+      : itemOrId;
+  if (!item) return;
+
+  const reqSeq = ++inspectorReqSeq;
+  hideSafetyPopover();
+
+  setState(
+    {
+      drawer: state.drawer.executing ? state.drawer : { ...state.drawer, open: false },
+      inspector: {
+        open: true,
+        itemId: item.id,
+        loading: true,
+        children: null,
+        error: null
+      }
+    },
+    'inspector'
+  );
+
+  try {
+    const children = await ipc.inspectItemChildren({ path: item.path, limit: 12 });
+    if (reqSeq !== inspectorReqSeq) return;
+    const cur = getState().inspector;
+    if (!cur.open || cur.itemId !== item.id) return;
+    setState(
+      {
+        inspector: {
+          ...cur,
+          loading: false,
+          children,
+          error: null
+        }
+      },
+      'inspector'
+    );
+  } catch (err) {
+    if (reqSeq !== inspectorReqSeq) return;
+    const cur = getState().inspector;
+    if (!cur.open || cur.itemId !== item.id) return;
+    setState(
+      {
+        inspector: {
+          ...cur,
+          loading: false,
+          children: null,
+          error: err?.message || String(err)
+        }
+      },
+      'inspector'
+    );
+  }
+}
+
+function closeInspector() {
+  inspectorReqSeq += 1;
+  setState(
+    {
+      inspector: {
+        ...getState().inspector,
+        open: false,
+        loading: false
+      }
+    },
+    'inspector'
+  );
+}
+
 async function executeCurrentPlan() {
   const { drawer } = getState();
   if (!drawer.plan || drawer.executing) return;
@@ -527,6 +836,7 @@ async function executeCurrentPlan() {
       {
         scanReport: nextReport,
         selectedIds: nextSel,
+        presets: ipc.computePresetsFromItems(nextReport?.items || []),
         drawer: {
           ...getState().drawer,
           executing: false,
@@ -536,7 +846,7 @@ async function executeCurrentPlan() {
       'execution-complete'
     );
 
-    await refreshHistory();
+    await Promise.all([refreshHistory(), refreshSavingsStats(), refreshPresets(nextReport?.items || [])]);
   } catch (err) {
     setState(
       {
@@ -609,6 +919,25 @@ async function refreshHistory() {
   }
 }
 
+async function refreshSavingsStats() {
+  try {
+    const savingsStats = await ipc.getSavingsStats();
+    setState({ savingsStats }, 'savings');
+  } catch (err) {
+    console.error('get_savings_stats failed:', err);
+  }
+}
+
+async function refreshPresets(items = null) {
+  const sourceItems = items ?? getState().scanReport?.items ?? [];
+  try {
+    const presets = await ipc.getPresets(sourceItems);
+    setState({ presets: Array.isArray(presets) ? presets : [] }, 'presets');
+  } catch (err) {
+    console.error('get_presets failed:', err);
+  }
+}
+
 async function updateConfig(patch) {
   const merged = { ...getState().config, ...patch };
   try {
@@ -668,6 +997,31 @@ const appCallbacks = {
       'info'
     );
   },
+  applyPreset(preset) {
+    if (!preset) return;
+    const ids = Array.isArray(preset.itemIds) ? preset.itemIds : [];
+    const selectedCount = ids.length > 0 ? setSelectedIds(ids) : 0;
+    if (selectedCount > 0) {
+      openPreview('trash');
+      return;
+    }
+    const targetCat = preset.categoryFilter || 'all';
+    setFilters({ category: targetCat, query: '' });
+    setState({ activeView: 'list' }, 'nav');
+    showToast(t('dashboard.presetEmptyToast'), 'info');
+  },
+  inspectItem(item) {
+    if (!item) return;
+    const evt = new CustomEvent('agentsweep:inspect-item', {
+      detail: { item, itemId: item.id },
+      cancelable: true
+    });
+    const notHandled = window.dispatchEvent(evt);
+    if (notHandled) {
+      openInspector(item);
+    }
+  },
+  closeInspector,
   openPreview() {
     openPreview('trash');
   },
@@ -720,7 +1074,15 @@ const appCallbacks = {
         nextReport = recomputeLocalTotals(curReport, updatedItems);
       }
 
-      setState({ config: saved, scanReport: nextReport, selectedIds: nextSel }, 'whitelist');
+      setState(
+        {
+          config: saved,
+          scanReport: nextReport,
+          selectedIds: nextSel,
+          presets: ipc.computePresetsFromItems(nextReport?.items || [])
+        },
+        'whitelist'
+      );
       showToast(t('list.whitelistedToast', { path: middleEllipsis(path, 48) }), 'success');
     } catch (err) {
       showToast(t('settings.saveFailedToast', { error: err?.message || String(err) }), 'error');
@@ -763,7 +1125,7 @@ const appCallbacks = {
       if (Array.isArray(res.messages) && res.messages.length > 0 && res.failedCount > 0) {
         showToast(res.messages[0], 'info', 5500);
       }
-      await refreshHistory();
+      await Promise.all([refreshHistory(), refreshSavingsStats()]);
     } catch (err) {
       showToast(t('history.undoFailedToast', { error: err?.message || String(err) }), 'error');
       await refreshHistory();
@@ -783,6 +1145,16 @@ function bindGlobalChrome() {
 
   document.getElementById('btn-scan-action')?.addEventListener('click', () => {
     runScan();
+  });
+
+  document.getElementById('btn-scan-radar-cancel')?.addEventListener('click', () => {
+    if (getState().scanStatus === 'scanning') {
+      runScan();
+    }
+  });
+
+  document.getElementById('btn-command-palette')?.addEventListener('click', () => {
+    triggerCommandPalette();
   });
 
   document.getElementById('pill-active-days')?.addEventListener('click', () => {
@@ -814,7 +1186,21 @@ function bindGlobalChrome() {
   });
 
   document.getElementById('drawer-backdrop')?.addEventListener('click', () => {
-    if (!getState().drawer.executing) closePreview();
+    const st = getState();
+    if (st.inspector?.open) {
+      closeInspector();
+    }
+    if (st.drawer?.open && !st.drawer.executing) {
+      closePreview();
+    }
+  });
+
+  window.addEventListener('agentsweep:inspect-item', (e) => {
+    const target = e.detail?.item || e.detail?.itemId;
+    if (target) {
+      e.preventDefault();
+      openInspector(target);
+    }
   });
 
   document.addEventListener('click', (e) => {
@@ -826,11 +1212,61 @@ function bindGlobalChrome() {
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      hideSafetyPopover();
-      if (getState().drawer.open && !getState().drawer.executing) {
+    const st = getState();
+    const activeEl = document.activeElement;
+    const tag = activeEl?.tagName;
+    const inEditable = Boolean(
+      tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl?.isContentEditable
+    );
+    const pop = document.getElementById('popover-layer');
+    const popoverOpen = Boolean(pop && !pop.classList.contains('hidden'));
+
+    const match = resolveGlobalShortcut(e, {
+      isMockMode: st.isMockMode,
+      activeView: st.activeView,
+      paletteOpen: isCommandPaletteOpen(),
+      popoverOpen,
+      inspectorOpen: Boolean(st.inspector?.open),
+      drawerOpen: Boolean(st.drawer?.open),
+      drawerExecuting: Boolean(st.drawer?.executing),
+      inEditable
+    });
+    if (!match) return;
+
+    e.preventDefault();
+    switch (match.action) {
+      case 'toggle-palette':
+        toggleCommandPalette();
+        break;
+      case 'open-palette':
+        openCommandPalette();
+        break;
+      case 'close-palette':
+        closeCommandPalette(true);
+        break;
+      case 'close-popover':
+        hideSafetyPopover();
+        break;
+      case 'close-inspector':
+        closeInspector();
+        break;
+      case 'close-drawer':
         closePreview();
+        break;
+      case 'run-scan':
+        runScan();
+        break;
+      case 'navigate':
+        appCallbacks.navigate(match.view);
+        break;
+      case 'focus-list-search': {
+        const searchInput = document.getElementById('list-search-input');
+        searchInput?.focus();
+        searchInput?.select?.();
+        break;
       }
+      default:
+        break;
     }
   });
 
@@ -842,7 +1278,13 @@ function bindGlobalChrome() {
 }
 
 async function bootstrap() {
+  hydrateShellIcons();
+  observeDrawerVisibility();
+
   const mockMode = !ipc.isTauriRuntime();
+  if (isMacPlatform && !mockMode && document.documentElement.dataset.titlebar === 'overlay') {
+    document.documentElement.classList.add('platform-macos');
+  }
   setState({ isMockMode: mockMode }, 'init');
 
   let config = getState().config;
@@ -857,12 +1299,21 @@ async function bootstrap() {
   applyTheme(config.theme || 'system');
 
   setState({ config, resolvedLang }, 'boot');
+  initCommandPalette(appCallbacks);
   bindGlobalChrome();
 
   subscribe((_, reason) => {
     renderShellChrome();
     if (reason === 'drawer') {
       renderPreviewDrawer(appCallbacks);
+      renderInspectorDrawer(appCallbacks);
+      syncDrawerOpenState();
+      return;
+    }
+    if (reason === 'inspector') {
+      renderPreviewDrawer(appCallbacks);
+      renderInspectorDrawer(appCallbacks);
+      syncDrawerOpenState();
       return;
     }
     if (reason === 'language') {
@@ -872,6 +1323,10 @@ async function bootstrap() {
     if (getState().drawer.open) {
       renderPreviewDrawer(appCallbacks);
     }
+    if (getState().inspector.open) {
+      renderInspectorDrawer(appCallbacks);
+    }
+    syncDrawerOpenState();
   });
 
   renderShellChrome();
@@ -887,7 +1342,7 @@ async function bootstrap() {
     console.warn('tray-quick-scan listener failed:', err);
   }
 
-  await Promise.all([refreshDoctor(), refreshHistory()]);
+  await Promise.all([refreshDoctor(), refreshHistory(), refreshSavingsStats()]);
 
   // Auto-populate browser Mock Mode preview so all views are immediately interactive.
   if (mockMode) {

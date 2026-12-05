@@ -27,8 +27,9 @@ pub use activity::{
     find_recent_project_activity, find_windows_file_lockers, probe_unix_advisory_lock,
 };
 pub use cleaner_core::{
-    AuditEntry, DeleteMode, ExecutionItemResult, ExecutionItemStatus, ExecutionReport, PlanItem,
-    PlanManifest, SafetyDecision, SafetyEvaluator, SafetyReason, SafetyStatus, UndoReport,
+    AuditEntry, DailySavingsPoint, DeleteMode, ExecutionItemResult, ExecutionItemStatus,
+    ExecutionReport, PlanItem, PlanManifest, SafetyDecision, SafetyEvaluator, SafetyReason,
+    SafetyStageCheck, SafetyStatus, SavingsStats, UndoReport,
 };
 pub use doctor::{run_doctor, run_doctor_with_provider};
 pub use executor::{
@@ -41,12 +42,26 @@ pub use guards::{
     preflight_windows_recycle_bin, probe_macos_fda, resolve_target_safely, verify_root_containment,
     verify_toctou,
 };
-pub use journal::{AuditJournal, JOURNAL_FILE_NAME, MAX_JOURNAL_AGE_DAYS, MAX_JOURNAL_BYTES};
+pub use journal::{
+    AuditJournal, JOURNAL_FILE_NAME, MAX_JOURNAL_AGE_DAYS, MAX_JOURNAL_BYTES,
+    infer_category_from_rule_id,
+};
 pub use planner::PlanBuilder;
 pub use whitelist::{
     IGNORE_SENTINEL_FILE, WhitelistMatcher, check_credential_denylist, find_ignore_sentinel,
     is_protected_credential_name,
 };
+
+/// Canonical 7-stage safety keys matching the UI Inspector checklist (`ui/js/views/inspector.js`) 1:1.
+pub const SAFETY_STAGE_KEYS: [(u8, &str); 7] = [
+    (1, "path_containment"),
+    (2, "system_credentials"),
+    (3, "user_whitelist"),
+    (4, "activity_floor"),
+    (5, "git_integrity"),
+    (6, "process_locks"),
+    (7, "strategy_integrity"),
+];
 
 const DEFAULT_PROCESS_CACHE_TTL: Duration = Duration::from_secs(2);
 
@@ -143,45 +158,56 @@ impl SafetyEvaluator for DefaultSafetyEvaluator {
         last_modified_ms: i64,
     ) -> SafetyDecision {
         let mut decision = SafetyDecision::allow();
+        let mut stages = StageTracker::new();
         let home_dir = self.paths.home_dir();
 
         // Virtual daemon-managed targets (e.g. Docker BuildKit cache, Ollama model tags)
         // skip filesystem-only canonicalization/traversal checks while still honoring user
-        // whitelists and active process conflicts.
+        // whitelists, active process conflicts, and strategy advisories.
         if candidate.is_virtual {
             if let Some(reason) = self
                 .whitelist
                 .check(&candidate.path, candidate.project_root.as_deref())
             {
-                decision.push_block(reason);
+                stages.record_block(&mut decision, 3, reason);
             }
             if !candidate.active_process_names.is_empty() {
                 let procs = self.snapshot_processes();
                 for reason in check_stage6_locks(candidate, &candidate.path, &procs) {
-                    decision.push_block(reason);
+                    let stage = if reason.code == "git_index_lock" {
+                        5
+                    } else {
+                        6
+                    };
+                    stages.record_block(&mut decision, stage, reason);
                 }
             }
-            return decision;
+            evaluate_stage7_strategy_advisory(&candidate.strategy, &mut decision, &mut stages);
+            return decision.with_stages(stages.into_stages());
         }
 
         // Stage 2a pre-check on raw path first so cross-platform forbidden roots (e.g. `C:\Windows`
         // or `/proc` tested on macOS) always return `forbidden_system_root` before parent resolution.
         if let Some(reason) = check_forbidden_path(&candidate.path, home_dir.as_deref()) {
-            decision.push_block(reason);
-            return decision;
+            stages.record_block(&mut decision, 2, reason);
+            evaluate_stage7_strategy_advisory(&candidate.strategy, &mut decision, &mut stages);
+            return decision.with_stages(stages.into_stages());
         }
 
         // Stage 1 — Canonical parent resolution, non-following symlink inspection & root containment.
         let resolved = match resolve_target_safely(&candidate.path) {
             Ok(r) => r,
             Err(reason) => {
-                decision.push_block(reason);
-                return decision;
+                stages.record_block(&mut decision, 1, reason);
+                evaluate_stage7_strategy_advisory(&candidate.strategy, &mut decision, &mut stages);
+                return decision.with_stages(stages.into_stages());
             }
         };
 
         if resolved.is_symlink_or_reparse {
-            decision.push_block(
+            stages.record_block(
+                &mut decision,
+                1,
                 SafetyReason::new(
                     "symlink_target",
                     "Target itself is a symlink or NTFS reparse point; refusing to follow or delete",
@@ -193,28 +219,29 @@ impl SafetyEvaluator for DefaultSafetyEvaluator {
         if let Some(ref scan_root) = candidate.scan_root
             && let Err(reason) = verify_root_containment(&resolved.canonical_path, scan_root, false)
         {
-            decision.push_block(reason);
+            stages.record_block(&mut decision, 1, reason);
         }
 
         if let Some(ref project_root) = candidate.project_root
             && let Err(reason) =
                 verify_root_containment(&resolved.canonical_path, project_root, true)
         {
-            decision.push_block(reason);
+            stages.record_block(&mut decision, 1, reason);
         }
 
         // Stage 2a post-canonicalization OS root & sensitive `$HOME` blacklist (catches symlinked parents).
         if let Some(reason) = check_forbidden_path(&resolved.canonical_path, home_dir.as_deref()) {
-            decision.push_block(reason);
+            stages.record_block(&mut decision, 2, reason);
+            evaluate_stage7_strategy_advisory(&candidate.strategy, &mut decision, &mut stages);
             // Never walk inside forbidden OS/home directories.
-            return decision;
+            return decision.with_stages(stages.into_stages());
         }
 
         // Stage 1 OS metadata flags (macOS SIP/immutable & iCloud/OneDrive placeholders).
         if let Ok(meta) = fs::symlink_metadata(&resolved.canonical_path)
             && let Some(reason) = check_os_flags(&resolved.canonical_path, &meta)
         {
-            decision.push_block(reason);
+            stages.record_block(&mut decision, 1, reason);
         }
 
         // Stage 2b — Defense-in-depth built-in credential/config denylist.
@@ -223,7 +250,7 @@ impl SafetyEvaluator for DefaultSafetyEvaluator {
             candidate.category,
             &candidate.strategy,
         ) {
-            decision.push_block(reason);
+            stages.record_block(&mut decision, 2, reason);
         }
 
         // Stage 3 — User whitelist paths, compiled globs, and `.agent-cleaner-ignore`.
@@ -231,7 +258,7 @@ impl SafetyEvaluator for DefaultSafetyEvaluator {
             .whitelist
             .check(&resolved.canonical_path, candidate.project_root.as_deref())
         {
-            decision.push_block(reason);
+            stages.record_block(&mut decision, 3, reason);
         }
 
         // Stage 4 — Active-days protection + hard 30-minute live-session floor on `AgentData`.
@@ -242,7 +269,7 @@ impl SafetyEvaluator for DefaultSafetyEvaluator {
             self.config.active_days_threshold,
             self.clock.now_ms(),
         ) {
-            decision.push_block(reason);
+            stages.record_block(&mut decision, 4, reason);
         }
 
         // Stage 5 — Read-only Git worktree / agent clone guard.
@@ -251,7 +278,7 @@ impl SafetyEvaluator for DefaultSafetyEvaluator {
                 GitWorktreeStatus::NotAGitWorktree | GitWorktreeStatus::CleanPushed => {}
                 GitWorktreeStatus::Unsafe { reasons } => {
                     for reason in reasons {
-                        decision.push_block(reason);
+                        stages.record_block(&mut decision, 5, reason);
                     }
                 }
             }
@@ -260,18 +287,85 @@ impl SafetyEvaluator for DefaultSafetyEvaluator {
         // Stage 6 — Running agent/IDE processes, project CWD locks, SQLite WAL, lockfiles, RM.
         let procs = self.snapshot_processes();
         for reason in check_stage6_locks(candidate, &resolved.canonical_path, &procs) {
-            decision.push_block(reason);
+            let stage = if reason.code == "git_index_lock" {
+                5
+            } else {
+                6
+            };
+            stages.record_block(&mut decision, stage, reason);
         }
 
-        // Windows Recycle Bin pre-flight advisory (PlanExecutor enforces hard abort before trash).
+        // Stage 7 — Strategy & Plan Integrity (Windows Recycle Bin pre-flight + advisory/VACUUM).
         if matches!(candidate.strategy, CleanStrategy::Trash) {
             let rb = preflight_windows_recycle_bin(&resolved.canonical_path, size.physical_bytes);
             if let Some(reason) = rb.to_safety_reason() {
-                decision.push_warn(reason);
+                stages.record_warn(&mut decision, 7, reason);
             }
         }
+        evaluate_stage7_strategy_advisory(&candidate.strategy, &mut decision, &mut stages);
 
-        decision
+        decision.with_stages(stages.into_stages())
+    }
+}
+
+struct StageTracker {
+    stages: Vec<SafetyStageCheck>,
+}
+
+impl StageTracker {
+    fn new() -> Self {
+        Self {
+            stages: SAFETY_STAGE_KEYS
+                .iter()
+                .map(|&(stage, key)| SafetyStageCheck::pass(stage, key))
+                .collect(),
+        }
+    }
+
+    fn record_block(&mut self, decision: &mut SafetyDecision, stage: u8, reason: SafetyReason) {
+        self.record_code(stage, SafetyStatus::Block, &reason.code);
+        decision.push_block(reason);
+    }
+
+    fn record_warn(&mut self, decision: &mut SafetyDecision, stage: u8, reason: SafetyReason) {
+        self.record_code(stage, SafetyStatus::Warn, &reason.code);
+        decision.push_warn(reason);
+    }
+
+    fn record_code(&mut self, stage: u8, status: SafetyStatus, reason_code: &str) {
+        if let Some(entry) = self.stages.get_mut(usize::from(stage.saturating_sub(1))) {
+            if status > entry.status {
+                entry.status = status;
+            }
+            if !reason_code.is_empty() && !entry.reason_codes.iter().any(|c| c == reason_code) {
+                entry.reason_codes.push(reason_code.to_string());
+            }
+        }
+    }
+
+    fn into_stages(self) -> Vec<SafetyStageCheck> {
+        self.stages
+    }
+}
+
+fn evaluate_stage7_strategy_advisory(
+    strategy: &CleanStrategy,
+    decision: &mut SafetyDecision,
+    stages: &mut StageTracker,
+) {
+    let reason = match strategy {
+        CleanStrategy::AdvisoryOnly { .. } => Some(SafetyReason::new(
+            "advisory_only",
+            "Advisory-only target; manual compaction or review required (never auto-deleted)",
+        )),
+        CleanStrategy::VacuumOffline { .. } => Some(SafetyReason::new(
+            "advisory_only",
+            "Offline SQLite VACUUM guidance only; never raw-deleted automatically",
+        )),
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        stages.record_warn(decision, 7, reason);
     }
 }
 

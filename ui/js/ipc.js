@@ -26,7 +26,9 @@ function normalizeScanEvent(evt) {
       event: 'progress',
       scannedEntries: evt.scannedEntries ?? evt.scanned_entries ?? 0,
       foundItems: evt.foundItems ?? evt.found_items ?? 0,
-      currentPath: evt.currentPath ?? evt.current_path ?? ''
+      currentPath: evt.currentPath ?? evt.current_path ?? '',
+      foundReclaimableBytes: evt.foundReclaimableBytes ?? evt.found_reclaimable_bytes ?? null,
+      foundPhysicalBytes: evt.foundPhysicalBytes ?? evt.found_physical_bytes ?? null
     };
   }
   if (kind === 'itemFound') {
@@ -847,6 +849,8 @@ export async function startScan({ options = null, onEvent = null } = {}) {
   onEvent?.({ event: 'started', scanId });
 
   let walked = 0;
+  let foundReclaimableBytes = 0;
+  let foundPhysicalBytes = 0;
   const found = [];
   for (let i = 0; i < candidates.length; i += 1) {
     if (mockCancelled) {
@@ -856,17 +860,21 @@ export async function startScan({ options = null, onEvent = null } = {}) {
     const item = candidates[i];
     walked += Math.max(120, Math.round(item.size.fileCount * 0.45));
     found.push(item);
+    foundReclaimableBytes += item.size?.reclaimableNowBytes || 0;
+    foundPhysicalBytes += item.size?.physicalBytes || 0;
+    onEvent?.({ event: 'itemFound', item });
     onEvent?.({
       event: 'progress',
       scannedEntries: walked,
       foundItems: found.length,
-      currentPath: item.displayPath
+      currentPath: item.displayPath,
+      foundReclaimableBytes,
+      foundPhysicalBytes
     });
-    onEvent?.({ event: 'itemFound', item });
     if (i === 4) {
       onEvent?.({ event: 'permissionSkipped', path: '/Users/dev/Library/Mail' });
     }
-    await delay(42);
+    await delay(64);
   }
 
   const report = aggregateMockReport(found, startedAt, Math.round(performance.now() - t0));
@@ -928,7 +936,7 @@ export async function buildPlan({ itemIds, mode = 'trash' }) {
   const manifest = {
     planId,
     createdAt: new Date().toISOString(),
-    appVersion: '0.1.0-demo',
+    appVersion: '1.0.0-demo',
     configHash: (await mockSha256Hex(JSON.stringify(mockConfig))).slice(0, 16),
     planSha256,
     mode,
@@ -1171,6 +1179,515 @@ export async function openMacosFdaSettings() {
     return tauriInvoke('open_macos_fda_settings');
   }
   console.info('[AgentSweep Mock] open_macos_fda_settings');
+}
+
+// ============================================================================
+// SAVINGS TELEMETRY & QUICK CLEANUP PRESETS (Iter 4)
+// ============================================================================
+
+function formatIsoDay(ms) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function inferCategoryFromRuleId(ruleId = '') {
+  const r = String(ruleId).toLowerCase();
+  if (
+    r.startsWith('agent.') ||
+    r.startsWith('antigravity') ||
+    r.startsWith('claude') ||
+    r.startsWith('cursor') ||
+    r.startsWith('windsurf') ||
+    r.startsWith('codex')
+  ) {
+    return 'agentData';
+  }
+  if (r.startsWith('project.') || r.startsWith('build.')) {
+    return 'projectBuilds';
+  }
+  if (r.startsWith('cache.')) {
+    return 'toolCaches';
+  }
+  if (r.startsWith('docker.') || r.startsWith('models.') || r.startsWith('model.')) {
+    return 'modelsDocker';
+  }
+  return 'toolCaches';
+}
+
+function buildMockSavingsStats() {
+  // Realistic 10-day historical baseline curve + live mock cleanup executions
+  const baselineGb = [3.4, 0, 5.8, 2.1, 0, 7.6, 4.2, 1.9, 6.5, 4.8];
+  const baselineRuns = [1, 0, 1, 1, 0, 2, 1, 1, 1, 1];
+  const dayMap = new Map();
+
+  for (let i = 9; i >= 0; i -= 1) {
+    const dayStr = formatIsoDay(Date.now() - i * DAY_MS);
+    const idx = 9 - i;
+    dayMap.set(dayStr, {
+      date: dayStr,
+      freedBytes: Math.round(baselineGb[idx] * GB),
+      runCount: baselineRuns[idx]
+    });
+  }
+
+  // Merge any runs executed during this live session (excluding the seeded run already reflected in baseline)
+  const sessionRunIds = new Set();
+  let extraFreed = 0;
+  let extraItems = 0;
+  const extraByCat = {
+    agentData: 0,
+    projectBuilds: 0,
+    toolCaches: 0,
+    modelsDocker: 0
+  };
+
+  for (const entry of mockHistory) {
+    if (!entry || entry.runId === 'run-20261201-0942') continue;
+    const st = String(entry.status || '').toLowerCase();
+    if (st !== 'trashed' && st !== 'deleted' && st !== 'delegated') continue;
+    const freed = Number(entry.freedBytes) || 0;
+    extraFreed += freed;
+    extraItems += 1;
+    const cat = inferCategoryFromRuleId(entry.ruleId);
+    extraByCat[cat] = (extraByCat[cat] || 0) + freed;
+
+    const ts = Date.parse(entry.timestamp);
+    const dayStr = formatIsoDay(Number.isNaN(ts) ? Date.now() : ts);
+    if (dayMap.has(dayStr)) {
+      const slot = dayMap.get(dayStr);
+      slot.freedBytes += freed;
+      if (!sessionRunIds.has(entry.runId)) {
+        slot.runCount += 1;
+      }
+    }
+    sessionRunIds.add(entry.runId);
+  }
+
+  const dailySeries = Array.from(dayMap.values());
+  const baseTotal = Math.round(baselineGb.reduce((a, b) => a + b, 0) * GB);
+  const totalFreedBytes = baseTotal + extraFreed;
+  const totalRuns = baselineRuns.reduce((a, b) => a + b, 0) + sessionRunIds.size;
+  const totalItemsCleaned = 26 + extraItems;
+
+  return {
+    totalFreedBytes,
+    totalRuns,
+    totalItemsCleaned,
+    byCategory: {
+      agentData: Math.round(9.4 * GB) + extraByCat.agentData,
+      projectBuilds: Math.round(12.2 * GB) + extraByCat.projectBuilds,
+      toolCaches: Math.round(7.1 * GB) + extraByCat.toolCaches,
+      modelsDocker: Math.round(7.6 * GB) + extraByCat.modelsDocker
+    },
+    dailySeries
+  };
+}
+
+function buildSavingsStatsFromHistory(entries = []) {
+  const dayMap = new Map();
+  for (let i = 9; i >= 0; i -= 1) {
+    const dayStr = formatIsoDay(Date.now() - i * DAY_MS);
+    dayMap.set(dayStr, { date: dayStr, freedBytes: 0, runCount: 0 });
+  }
+
+  let totalFreedBytes = 0;
+  let totalItemsCleaned = 0;
+  const runIds = new Set();
+  const runsByDay = new Map();
+  const byCategory = {
+    agentData: 0,
+    projectBuilds: 0,
+    toolCaches: 0,
+    modelsDocker: 0
+  };
+
+  for (const entry of entries) {
+    if (!entry) continue;
+    const st = String(entry.status || '').toLowerCase();
+    if (st !== 'trashed' && st !== 'deleted' && st !== 'delegated') continue;
+    const freed = Number(entry.freedBytes ?? entry.freed_bytes) || 0;
+    totalFreedBytes += freed;
+    totalItemsCleaned += 1;
+    const rid = entry.runId || entry.run_id || '';
+    if (rid) runIds.add(rid);
+
+    const cat = inferCategoryFromRuleId(entry.ruleId || entry.rule_id);
+    byCategory[cat] = (byCategory[cat] || 0) + freed;
+
+    const ts = Date.parse(entry.timestamp);
+    if (!Number.isNaN(ts)) {
+      const dayStr = formatIsoDay(ts);
+      if (dayMap.has(dayStr)) {
+        const slot = dayMap.get(dayStr);
+        slot.freedBytes += freed;
+        if (!runsByDay.has(dayStr)) runsByDay.set(dayStr, new Set());
+        if (rid && !runsByDay.get(dayStr).has(rid)) {
+          runsByDay.get(dayStr).add(rid);
+          slot.runCount += 1;
+        }
+      }
+    }
+  }
+
+  return {
+    totalFreedBytes,
+    totalRuns: runIds.size,
+    totalItemsCleaned,
+    byCategory,
+    dailySeries: Array.from(dayMap.values())
+  };
+}
+
+function normalizeSavingsStats(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawSeries = Array.isArray(raw.dailySeries)
+    ? raw.dailySeries
+    : Array.isArray(raw.daily_series)
+    ? raw.daily_series
+    : Array.isArray(raw.series)
+    ? raw.series
+    : [];
+
+  const dailySeries = rawSeries.map((pt) => ({
+    date: String(pt.date || ''),
+    freedBytes: Number(pt.freedBytes ?? pt.freed_bytes) || 0,
+    runCount: Number(pt.runCount ?? pt.run_count) || 0
+  }));
+
+  const bc = raw.byCategory || raw.by_category || {};
+  return {
+    totalFreedBytes: Number(raw.totalFreedBytes ?? raw.total_freed_bytes) || 0,
+    totalRuns: Number(raw.totalRuns ?? raw.total_runs) || 0,
+    totalItemsCleaned: Number(raw.totalItemsCleaned ?? raw.total_items_cleaned) || 0,
+    byCategory: {
+      agentData: Number(bc.agentData ?? bc.agent_data) || 0,
+      projectBuilds: Number(bc.projectBuilds ?? bc.project_builds) || 0,
+      toolCaches: Number(bc.toolCaches ?? bc.tool_caches) || 0,
+      modelsDocker: Number(bc.modelsDocker ?? bc.models_docker) || 0
+    },
+    dailySeries
+  };
+}
+
+export async function getSavingsStats() {
+  if (isTauriRuntime()) {
+    try {
+      const raw = await tauriInvoke('get_savings_stats');
+      const normalized = normalizeSavingsStats(raw);
+      if (normalized) return normalized;
+    } catch {
+      // Graceful fallback when older backend lacks get_savings_stats
+    }
+    try {
+      const hist = await getHistory({ limit: 500 });
+      return buildSavingsStatsFromHistory(Array.isArray(hist) ? hist : []);
+    } catch {
+      return buildSavingsStatsFromHistory([]);
+    }
+  }
+  return buildMockSavingsStats();
+}
+
+function isSelectablePresetItem(item) {
+  if (!item || item.safety?.status === 'block') return false;
+  const strat = normalizeStrategy(item.strategy);
+  return strat.kind !== 'advisoryOnly' && strat.kind !== 'vacuumOffline';
+}
+
+export function computePresetsFromItems(items = []) {
+  const list = Array.isArray(items) ? items : [];
+
+  const buckets = [
+    {
+      id: 'safeQuick',
+      categoryFilter: 'all',
+      match: (item) =>
+        isSelectablePresetItem(item) &&
+        item.riskTier === 'safeRebuildable' &&
+        item.safety?.status === 'allow'
+    },
+    {
+      id: 'aiMediaLogs',
+      categoryFilter: 'agentData',
+      match: (item) => isSelectablePresetItem(item) && item.category === 'agentData'
+    },
+    {
+      id: 'staleBuilds',
+      categoryFilter: 'projectBuilds',
+      match: (item) => isSelectablePresetItem(item) && item.category === 'projectBuilds'
+    },
+    {
+      id: 'deepCaches',
+      categoryFilter: 'modelsDocker',
+      match: (item) => isSelectablePresetItem(item) && item.category === 'modelsDocker'
+    }
+  ];
+
+  return buckets.map((b) => {
+    const matched = list.filter(b.match);
+    let reclaimableBytes = 0;
+    let physicalBytes = 0;
+    let sharedHardlinkBytes = 0;
+    const itemIds = [];
+    for (const item of matched) {
+      itemIds.push(item.id);
+      reclaimableBytes += item.size?.reclaimableNowBytes || 0;
+      physicalBytes += item.size?.physicalBytes || 0;
+      sharedHardlinkBytes += item.size?.sharedHardlinkBytes || 0;
+    }
+    return {
+      id: b.id,
+      categoryFilter: b.categoryFilter,
+      itemIds,
+      itemCount: itemIds.length,
+      reclaimableBytes,
+      physicalBytes,
+      sharedHardlinkBytes
+    };
+  });
+}
+
+function normalizePresetEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const id = String(entry.id || '');
+  const catMap = {
+    safeQuick: 'all',
+    aiMediaLogs: 'agentData',
+    staleBuilds: 'projectBuilds',
+    deepCaches: 'modelsDocker'
+  };
+  const itemIds = Array.isArray(entry.itemIds)
+    ? entry.itemIds
+    : Array.isArray(entry.item_ids)
+    ? entry.item_ids
+    : [];
+  return {
+    id,
+    categoryFilter: entry.categoryFilter || catMap[id] || 'all',
+    itemIds,
+    itemCount: Number(entry.itemCount ?? entry.item_count ?? itemIds.length) || 0,
+    reclaimableBytes: Number(entry.reclaimableBytes ?? entry.reclaimable_bytes) || 0,
+    physicalBytes: Number(entry.physicalBytes ?? entry.physical_bytes) || 0,
+    sharedHardlinkBytes: Number(entry.sharedHardlinkBytes ?? entry.shared_hardlink_bytes) || 0
+  };
+}
+
+export async function getPresets(items = []) {
+  if (isTauriRuntime()) {
+    try {
+      const raw = await tauriInvoke('get_presets');
+      if (Array.isArray(raw) && raw.length > 0) {
+        const normalized = raw.map(normalizePresetEntry).filter(Boolean);
+        if (normalized.length > 0) return normalized;
+      }
+    } catch {
+      // Fall back to deterministic frontend preset computation over scanReport items
+    }
+  }
+  return computePresetsFromItems(items);
+}
+
+// ============================================================================
+// ITEM SUB-TREE INSPECTOR (Iter 6)
+// ============================================================================
+
+function normalizeChildrenResponse(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawChildren = Array.isArray(raw.children) ? raw.children : [];
+  return {
+    totalPhysicalBytes: Number(raw.totalPhysicalBytes ?? raw.total_physical_bytes) || 0,
+    totalChildrenCount: Number(raw.totalChildrenCount ?? raw.total_children_count ?? rawChildren.length) || 0,
+    truncated: Boolean(raw.truncated),
+    otherBytes: Number(raw.otherBytes ?? raw.other_bytes) || 0,
+    otherCount: Number(raw.otherCount ?? raw.other_count) || 0,
+    children: rawChildren.map((c) => ({
+      name: String(c.name || ''),
+      path: String(c.path || ''),
+      isDir: Boolean(c.isDir ?? c.is_dir),
+      physicalBytes: Number(c.physicalBytes ?? c.physical_bytes) || 0,
+      fileCount: Number(c.fileCount ?? c.file_count) || 1
+    }))
+  };
+}
+
+function buildMockChildrenForPath(targetPath, limit = 12) {
+  const p = String(targetPath || '');
+  const item = mockCatalog.find((m) => m.path === p);
+  const totalBytes = item?.size?.physicalBytes || Math.round(1.2 * GB);
+  const basePath = p.replace(/\/$/, '');
+
+  const makeEntry = (name, isDir, frac, fileCount) => ({
+    name,
+    path: `${basePath}/${name}`,
+    isDir,
+    physicalBytes: Math.max(4096, Math.round(totalBytes * frac)),
+    fileCount
+  });
+
+  let blueprint = null;
+  if (p.includes('browser_recordings')) {
+    blueprint = {
+      totalChildrenCount: 28,
+      entries: [
+        makeEntry('session-2026-11-18-checkout-flow.webp', false, 0.24, 1),
+        makeEntry('session-2026-11-14-dashboard-audit.webp', false, 0.19, 1),
+        makeEntry('session-2026-11-11-auth-oauth-debug.webp', false, 0.16, 1),
+        makeEntry('session-2026-11-09-treemap-qa.webp', false, 0.12, 1),
+        makeEntry('frames-cache-4a9c', true, 0.11, 1420),
+        makeEntry('dom-snapshots-archive', true, 0.08, 980),
+        makeEntry('session-2026-11-02-ci-repro.webp', false, 0.05, 1)
+      ]
+    };
+  } else if (p.endsWith('/target')) {
+    blueprint = {
+      totalChildrenCount: 16,
+      entries: [
+        makeEntry('debug/deps', true, 0.44, 6840),
+        makeEntry('debug/incremental', true, 0.28, 7910),
+        makeEntry('debug/build', true, 0.13, 2140),
+        makeEntry('release/deps', true, 0.08, 1120),
+        makeEntry('debug/.fingerprint', true, 0.04, 380),
+        makeEntry('CACHEDIR.TAG', false, 0.001, 1)
+      ]
+    };
+  } else if (p.endsWith('/node_modules')) {
+    blueprint = {
+      totalChildrenCount: 412,
+      entries: [
+        makeEntry('@next/swc-darwin-arm64', true, 0.22, 14),
+        makeEntry('playwright-core', true, 0.14, 1820),
+        makeEntry('typescript', true, 0.11, 2410),
+        makeEntry('@esbuild', true, 0.09, 28),
+        makeEntry('lucide-react', true, 0.07, 4120),
+        makeEntry('webpack', true, 0.06, 980),
+        makeEntry('@babel', true, 0.05, 1650),
+        makeEntry('lodash', true, 0.03, 1054)
+      ]
+    };
+  } else if (p.includes('.venv')) {
+    blueprint = {
+      totalChildrenCount: 94,
+      entries: [
+        makeEntry('lib/python3.12/site-packages/torch', true, 0.56, 8920),
+        makeEntry('lib/python3.12/site-packages/transformers', true, 0.15, 3410),
+        makeEntry('lib/python3.12/site-packages/scipy', true, 0.09, 2850),
+        makeEntry('lib/python3.12/site-packages/numpy', true, 0.07, 1420),
+        makeEntry('lib/python3.12/site-packages/pydantic_core', true, 0.04, 110)
+      ]
+    };
+  } else if (p.includes('ms-playwright')) {
+    blueprint = {
+      totalChildrenCount: 6,
+      entries: [
+        makeEntry('chromium-1148', true, 0.42, 2410),
+        makeEntry('chromium_headless_shell-1148', true, 0.23, 1290),
+        makeEntry('webkit-2104', true, 0.21, 1980),
+        makeEntry('firefox-1466', true, 0.12, 1140),
+        makeEntry('ffmpeg-1010', true, 0.02, 20)
+      ]
+    };
+  } else if (p.includes('.ollama')) {
+    blueprint = {
+      totalChildrenCount: 5,
+      entries: [
+        makeEntry('blobs/sha256-9a7f8c2e1b4d (Q4_K_M weights)', false, 0.96, 1),
+        makeEntry('blobs/sha256-3e19d0a4b211 (tokenizer.json)', false, 0.025, 1),
+        makeEntry('blobs/sha256-7c02a91e8f33 (modelfile)', false, 0.01, 1),
+        makeEntry('manifest.json', false, 0.005, 1)
+      ]
+    };
+  } else if (p.includes('huggingface')) {
+    blueprint = {
+      totalChildrenCount: 28,
+      entries: [
+        makeEntry('blobs/model-00001-of-00004.safetensors', false, 0.27, 1),
+        makeEntry('blobs/model-00002-of-00004.safetensors', false, 0.26, 1),
+        makeEntry('blobs/model-00003-of-00004.safetensors', false, 0.25, 1),
+        makeEntry('blobs/model-00004-of-00004.safetensors', false, 0.20, 1),
+        makeEntry('snapshots/main/tokenizer.json', false, 0.015, 1)
+      ]
+    };
+  } else if (p.includes('docker://')) {
+    blueprint = {
+      totalChildrenCount: 142,
+      entries: [
+        makeEntry('buildkit-layer-rust-musl-builder', true, 0.38, 42),
+        makeEntry('buildkit-layer-node22-pnpm-deps', true, 0.27, 38),
+        makeEntry('buildkit-layer-python-cuda-wheels', true, 0.21, 31),
+        makeEntry('buildkit-mount-cache-apt', true, 0.09, 19)
+      ]
+    };
+  } else if (p.endsWith('Docker.raw') || p.endsWith('state.vscdb')) {
+    const leaf = p.split(/[\\/]/).pop() || p;
+    return {
+      totalPhysicalBytes: totalBytes,
+      totalChildrenCount: 1,
+      truncated: false,
+      otherBytes: 0,
+      otherCount: 0,
+      children: [
+        {
+          name: leaf,
+          path: p,
+          isDir: false,
+          physicalBytes: totalBytes,
+          fileCount: 1
+        }
+      ]
+    };
+  } else {
+    blueprint = {
+      totalChildrenCount: 18,
+      entries: [
+        makeEntry('cache-shards', true, 0.41, Math.max(12, Math.round((item?.size?.fileCount || 200) * 0.4))),
+        makeEntry('snapshots', true, 0.26, Math.max(8, Math.round((item?.size?.fileCount || 200) * 0.28))),
+        makeEntry('logs-archive', true, 0.16, Math.max(4, Math.round((item?.size?.fileCount || 200) * 0.18))),
+        makeEntry('index.pack', false, 0.09, 1)
+      ]
+    };
+  }
+
+  const sliced = blueprint.entries.slice(0, Math.max(1, limit));
+  const shownBytes = sliced.reduce((acc, c) => acc + c.physicalBytes, 0);
+  const otherBytes = Math.max(0, totalBytes - shownBytes);
+  const otherCount = Math.max(0, blueprint.totalChildrenCount - sliced.length);
+
+  return {
+    totalPhysicalBytes: totalBytes,
+    totalChildrenCount: blueprint.totalChildrenCount,
+    truncated: otherCount > 0,
+    otherBytes,
+    otherCount,
+    children: sliced
+  };
+}
+
+export async function inspectItemChildren({ path, limit = 12 }) {
+  if (isTauriRuntime()) {
+    try {
+      const raw = await tauriInvoke('inspect_item_children', { path, limit });
+      const normalized = normalizeChildrenResponse(raw);
+      if (normalized) return normalized;
+    } catch (err) {
+      // If backend does not yet expose inspect_item_children, return clean empty breakdown
+      if (/not found|unknown command/i.test(String(err))) {
+        return {
+          totalPhysicalBytes: 0,
+          totalChildrenCount: 0,
+          truncated: false,
+          otherBytes: 0,
+          otherCount: 0,
+          children: []
+        };
+      }
+      throw err;
+    }
+  }
+  await delay(140);
+  return buildMockChildrenForPath(path, limit);
 }
 
 export async function onTrayQuickScan(handler) {

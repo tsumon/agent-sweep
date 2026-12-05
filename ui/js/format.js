@@ -9,6 +9,8 @@ const HTML_ESCAPE_MAP = {
   "'": '&#39;'
 };
 
+const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+
 /**
  * Escapes untrusted strings (especially arbitrary filesystem paths or CLI output)
  * before interpolation into HTML templates.
@@ -19,28 +21,44 @@ export function escapeHtml(value) {
 }
 
 /**
+ * Splits a byte count into `{ value, unit }` using binary-friendly IEC units (B / KB / MB / GB / TB)
+ * so Hero displays can render large tabular numerals alongside crisp muted units.
+ */
+export function splitFormattedBytes(bytes, decimals = 1) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) {
+    return { value: '0', unit: 'B' };
+  }
+  if (n < 1024) {
+    return { value: String(Math.round(n)), unit: 'B' };
+  }
+
+  const k = 1024;
+  const idx = Math.min(Math.floor(Math.log(n) / Math.log(k)), BYTE_UNITS.length - 1);
+  const val = n / Math.pow(k, idx);
+  const dp = idx >= 3 ? Math.max(decimals, val < 10 ? 2 : 1) : val >= 100 ? 0 : decimals;
+  return {
+    value: val.toFixed(dp),
+    unit: BYTE_UNITS[idx]
+  };
+}
+
+/**
  * Human-readable byte formatter using IEC/standard binary-friendly units (B / KB / MB / GB / TB).
  */
 export function formatBytes(bytes, decimals = 1) {
-  const n = Number(bytes);
-  if (!Number.isFinite(n) || n <= 0) return '0 B';
-  if (n < 1024) return `${Math.round(n)} B`;
-
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-  const k = 1024;
-  const idx = Math.min(Math.floor(Math.log(n) / Math.log(k)), units.length - 1);
-  const val = n / Math.pow(k, idx);
-  const dp = idx >= 3 ? Math.max(decimals, val < 10 ? 2 : 1) : val >= 100 ? 0 : decimals;
-  return `${val.toFixed(dp)} ${units[idx]}`;
+  const { value, unit } = splitFormattedBytes(bytes, decimals);
+  return `${value} ${unit}`;
 }
 
 export function formatCount(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return '0';
+  const rounded = Math.round(n);
   try {
-    return new Intl.NumberFormat(getLang() === 'zh-CN' ? 'zh-CN' : 'en-US').format(n);
+    return new Intl.NumberFormat(getLang() === 'zh-CN' ? 'zh-CN' : 'en-US').format(rounded);
   } catch {
-    return String(n);
+    return String(rounded);
   }
 }
 

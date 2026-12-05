@@ -19,7 +19,8 @@ use crate::model::{
 };
 use crate::progress::ScanProgressSink;
 use crate::size::{
-    InodeTracker, ItemInodeRef, MeasureOptions, MountGuard, measure_path, reconcile_item_sizes,
+    InodeTracker, ItemInodeRef, MEASURE_PROGRESS_ENTRY_STRIDE, MEASURE_PROGRESS_MIN_INTERVAL,
+    MeasureOptions, MountGuard, measure_path, reconcile_item_sizes,
 };
 
 /// Injectable OS directory and environment resolver so discovery rules and config
@@ -704,6 +705,15 @@ struct MeasuredScanItem {
     cloud_placeholders_skipped: u64,
 }
 
+/// Full output of a scan pass including per-item multi-link inode references so callers
+/// (such as `src-tauri` after cleanup pruning) can preserve exact cross-item hardlink
+/// reconciliation via [`recompute_report_aggregates_with_inodes`].
+#[derive(Debug, Clone)]
+pub struct ScanRunOutput {
+    pub report: ScanReport,
+    pub item_inode_refs: HashMap<String, Vec<ItemInodeRef>>,
+}
+
 /// Coordinates canonical candidate deduplication, parallel measurement (`rayon`),
 /// safety evaluation, live `ScanEvent` streaming, and cross-item hardlink reconciliation.
 pub struct ScanCoordinator;
@@ -722,6 +732,34 @@ impl ScanCoordinator {
         clock: &dyn Clock,
         mount_guard: &MountGuard,
     ) -> CoreResult<ScanReport> {
+        Self::run_with_inodes(
+            candidates,
+            options,
+            config,
+            paths,
+            evaluator,
+            sink,
+            cancel,
+            clock,
+            mount_guard,
+        )
+        .map(|out| out.report)
+    }
+
+    /// Runs the full measurement, safety evaluation, and aggregation pipeline and also returns
+    /// per-item multi-link inode references keyed by `ScanItem.id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_inodes(
+        candidates: Vec<RuleCandidate>,
+        options: &ScanOptions,
+        config: &AppConfig,
+        paths: &dyn PathProvider,
+        evaluator: &dyn SafetyEvaluator,
+        sink: &dyn ScanProgressSink,
+        cancel: &Arc<AtomicBool>,
+        clock: &dyn Clock,
+        mount_guard: &MountGuard,
+    ) -> CoreResult<ScanRunOutput> {
         let scan_id = Uuid::new_v4().to_string();
         let started_at = clock.now_rfc3339();
         let started_instant = Instant::now();
@@ -748,6 +786,46 @@ impl ScanCoordinator {
         let tracker = InodeTracker::new();
         let scanned_entries = AtomicU64::new(0);
         let found_items = AtomicU64::new(0);
+        let found_reclaimable_bytes = AtomicU64::new(0);
+        let found_physical_bytes = AtomicU64::new(0);
+        let last_walk_progress_ms = AtomicU64::new(0);
+        let last_walk_progress_entries = AtomicU64::new(0);
+        let emit_lock = Mutex::new(());
+        let min_interval_ms =
+            u64::try_from(MEASURE_PROGRESS_MIN_INTERVAL.as_millis()).unwrap_or(60);
+
+        let walk_progress_cb = |entries: u64, current_path: &Path| {
+            let elapsed_ms =
+                u64::try_from(started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let prev_ms = last_walk_progress_ms.load(Ordering::Relaxed);
+            let prev_entries = last_walk_progress_entries.load(Ordering::Relaxed);
+            if elapsed_ms.saturating_sub(prev_ms) < min_interval_ms
+                && entries.saturating_sub(prev_entries) < MEASURE_PROGRESS_ENTRY_STRIDE
+            {
+                return;
+            }
+            let display = shorten_display_path(current_path, home_dir.as_deref());
+            if let Ok(_guard) = emit_lock.lock() {
+                let cur_entries = scanned_entries.load(Ordering::Relaxed);
+                let locked_prev_ms = last_walk_progress_ms.load(Ordering::Relaxed);
+                let locked_prev_entries = last_walk_progress_entries.load(Ordering::Relaxed);
+                if elapsed_ms.saturating_sub(locked_prev_ms) < min_interval_ms
+                    && cur_entries.saturating_sub(locked_prev_entries)
+                        < MEASURE_PROGRESS_ENTRY_STRIDE
+                {
+                    return;
+                }
+                last_walk_progress_ms.store(elapsed_ms, Ordering::Relaxed);
+                last_walk_progress_entries.store(cur_entries, Ordering::Relaxed);
+                sink.on_event(ScanEvent::Progress {
+                    scanned_entries: cur_entries,
+                    found_items: found_items.load(Ordering::Relaxed),
+                    current_path: display,
+                    found_reclaimable_bytes: found_reclaimable_bytes.load(Ordering::Relaxed),
+                    found_physical_bytes: found_physical_bytes.load(Ordering::Relaxed),
+                });
+            }
+        };
 
         let measured_results: Vec<CoreResult<Option<MeasuredScanItem>>> =
             deduped
@@ -791,6 +869,7 @@ impl ScanCoordinator {
                             hardlink_heavy: candidate.hardlink_heavy,
                             cancel: Some(cancel.as_ref()),
                             progress_counter: Some(&scanned_entries),
+                            progress_callback: Some(&walk_progress_cb),
                         };
                         let m = measure_path(&candidate.path, &tracker, &opts)?;
                         (
@@ -837,13 +916,29 @@ impl ScanCoordinator {
                         selected_by_default,
                     };
 
-                    let total_found = found_items.fetch_add(1, Ordering::Relaxed) + 1;
-                    sink.on_event(ScanEvent::ItemFound { item: item.clone() });
-                    sink.on_event(ScanEvent::Progress {
-                        scanned_entries: scanned_entries.load(Ordering::Relaxed),
-                        found_items: total_found,
-                        current_path: display_path,
-                    });
+                    // Serialize `ItemFound` + cumulative `Progress` emission so streaming counters
+                    // (`scanned_entries`, `found_items`, `found_reclaimable_bytes`,
+                    // `found_physical_bytes`) remain strictly monotonically non-decreasing
+                    // across parallel rayon workers.
+                    if let Ok(_guard) = emit_lock.lock() {
+                        let total_found = found_items.fetch_add(1, Ordering::Relaxed) + 1;
+                        let total_reclaim = found_reclaimable_bytes
+                            .fetch_add(item.size.reclaimable_now_bytes, Ordering::Relaxed)
+                            .saturating_add(item.size.reclaimable_now_bytes);
+                        let total_phys = found_physical_bytes
+                            .fetch_add(item.size.physical_bytes, Ordering::Relaxed)
+                            .saturating_add(item.size.physical_bytes);
+                        let cur_entries = scanned_entries.load(Ordering::Relaxed);
+
+                        sink.on_event(ScanEvent::ItemFound { item: item.clone() });
+                        sink.on_event(ScanEvent::Progress {
+                            scanned_entries: cur_entries,
+                            found_items: total_found,
+                            current_path: display_path,
+                            found_reclaimable_bytes: total_reclaim,
+                            found_physical_bytes: total_phys,
+                        });
+                    }
 
                     Ok(Some(MeasuredScanItem {
                         item,
@@ -894,31 +989,14 @@ impl ScanCoordinator {
                 .then_with(|| a.item.path.cmp(&b.item.path))
         });
 
-        // Reconcile global totals across all items (honest cross-item hardlink deduplication).
-        // Physical/logical footprints include all discovered items, while `reclaimable_now_bytes`
-        // and `shared_hardlink_bytes` reconcile strictly across non-blocked, actionable items.
-        let totals = reconcile_report_subset(measured_items.iter());
-
-        // Reconcile per-category summaries in canonical 4-category order.
-        let categories: Vec<CategorySummary> = Category::all()
-            .into_iter()
-            .map(|cat| {
-                let mut count = 0usize;
-                let cat_items: Vec<&MeasuredScanItem> = measured_items
-                    .iter()
-                    .filter(|m| m.item.category == cat)
-                    .inspect(|_| count += 1)
-                    .collect();
-                let cat_reconciled = reconcile_report_subset(cat_items.into_iter());
-                CategorySummary {
-                    category: cat,
-                    item_count: count,
-                    physical_bytes: cat_reconciled.physical_bytes,
-                    reclaimable_now_bytes: cat_reconciled.reclaimable_now_bytes,
-                    shared_hardlink_bytes: cat_reconciled.shared_hardlink_bytes,
-                }
-            })
-            .collect();
+        let mut item_inode_refs: HashMap<String, Vec<ItemInodeRef>> = HashMap::new();
+        let mut items: Vec<ScanItem> = Vec::with_capacity(measured_items.len());
+        for measured in measured_items {
+            if !measured.multi_link_inodes.is_empty() {
+                item_inode_refs.insert(measured.item.id.clone(), measured.multi_link_inodes);
+            }
+            items.push(measured.item);
+        }
 
         let mut warnings = Vec::new();
         if total_cloud_placeholders > 0 {
@@ -929,28 +1007,79 @@ impl ScanCoordinator {
 
         skipped_permissions.sort();
 
-        let items: Vec<ScanItem> = measured_items.into_iter().map(|m| m.item).collect();
         let completed_at = clock.now_rfc3339();
         let duration_ms = u64::try_from(started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let report = ScanReport {
+        let mut report = ScanReport {
             scan_id,
             started_at,
             completed_at,
             duration_ms,
-            totals,
-            categories,
+            totals: SizeBreakdown::default(),
+            categories: Vec::new(),
             items,
             skipped_permissions,
             warnings,
         };
+        recompute_report_aggregates_with_inodes(&mut report, &item_inode_refs);
 
         sink.on_event(ScanEvent::Completed {
             report: report.clone(),
         });
 
-        Ok(report)
+        Ok(ScanRunOutput {
+            report,
+            item_inode_refs,
+        })
     }
+}
+
+/// Recomputes `report.totals` and `report.categories` after items are pruned or updated
+/// (for example after cleanup execution or whitelist edits), preserving exact cross-item
+/// hardlink reconciliation using `item_inode_refs` keyed by `ScanItem.id`.
+pub fn recompute_report_aggregates_with_inodes(
+    report: &mut ScanReport,
+    item_inode_refs: &HashMap<String, Vec<ItemInodeRef>>,
+) {
+    let empty: &[ItemInodeRef] = &[];
+    let item_pairs: Vec<(&ScanItem, &[ItemInodeRef])> = report
+        .items
+        .iter()
+        .map(|item| {
+            let refs = item_inode_refs
+                .get(&item.id)
+                .map(Vec::as_slice)
+                .unwrap_or(empty);
+            (item, refs)
+        })
+        .collect();
+
+    // Reconcile global totals across all items (honest cross-item hardlink deduplication).
+    // Physical/logical footprints include all discovered items, while `reclaimable_now_bytes`
+    // and `shared_hardlink_bytes` reconcile strictly across non-blocked, actionable items.
+    report.totals = reconcile_items_subset(item_pairs.iter().copied());
+
+    // Reconcile per-category summaries in canonical 4-category order.
+    report.categories = Category::all()
+        .into_iter()
+        .map(|cat| {
+            let mut count = 0usize;
+            let cat_items: Vec<(&ScanItem, &[ItemInodeRef])> = item_pairs
+                .iter()
+                .copied()
+                .filter(|(item, _)| item.category == cat)
+                .inspect(|_| count += 1)
+                .collect();
+            let cat_reconciled = reconcile_items_subset(cat_items.into_iter());
+            CategorySummary {
+                category: cat,
+                item_count: count,
+                physical_bytes: cat_reconciled.physical_bytes,
+                reclaimable_now_bytes: cat_reconciled.reclaimable_now_bytes,
+                shared_hardlink_bytes: cat_reconciled.shared_hardlink_bytes,
+            }
+        })
+        .collect();
 }
 
 fn is_reclaimable_item(strategy: &CleanStrategy, status: SafetyStatus) -> bool {
@@ -961,18 +1090,14 @@ fn is_reclaimable_item(strategy: &CleanStrategy, status: SafetyStatus) -> bool {
         )
 }
 
-fn reconcile_report_subset<'a>(
-    items: impl Iterator<Item = &'a MeasuredScanItem> + Clone,
+fn reconcile_items_subset<'a>(
+    items: impl Iterator<Item = (&'a ScanItem, &'a [ItemInodeRef])> + Clone,
 ) -> SizeBreakdown {
-    let all = reconcile_item_sizes(
-        items
-            .clone()
-            .map(|m| (&m.item.size, m.multi_link_inodes.as_slice())),
-    );
+    let all = reconcile_item_sizes(items.clone().map(|(item, refs)| (&item.size, refs)));
     let reclaimable = reconcile_item_sizes(
         items
-            .filter(|m| is_reclaimable_item(&m.item.strategy, m.item.safety.status))
-            .map(|m| (&m.item.size, m.multi_link_inodes.as_slice())),
+            .filter(|(item, _)| is_reclaimable_item(&item.strategy, item.safety.status))
+            .map(|(item, refs)| (&item.size, refs)),
     );
     SizeBreakdown {
         physical_bytes: all.physical_bytes,

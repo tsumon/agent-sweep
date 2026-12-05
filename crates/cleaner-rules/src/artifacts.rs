@@ -10,11 +10,13 @@ use cleaner_core::{
     deduplicate_candidates, walk_root_parallel,
 };
 use ignore::WalkState;
+use rayon::prelude::*;
 
 use crate::agents::{build_git_worktree_remove_strategy, resolve_git_worktree_main_repo};
 use crate::paths::{
     TargetOs, dedup_paths, effective_scan_roots, env_path, exists_no_follow, is_real_dir,
-    is_real_file, resolve_env_or_defaults, windows_local_appdata_dir, xdg_cache_home,
+    is_real_file, measure_advisory_dir, resolve_env_or_defaults, windows_local_appdata_dir,
+    xdg_cache_home,
 };
 
 /// Parsed entry from `git worktree list --porcelain`.
@@ -135,6 +137,8 @@ impl RuleDetector for ProjectBuildDetector {
         detect_project_local_artifacts(ctx, &mut out);
         detect_global_build_caches(ctx, self.os, &mut out);
         detect_xcode(ctx, self.os, &mut out);
+        detect_android(ctx, &mut out);
+        detect_rustup(ctx, &mut out);
         detect_global_agent_worktrees(ctx, &mut out);
 
         deduplicate_candidates(out)
@@ -477,6 +481,68 @@ fn detect_project_local_artifacts(ctx: &DiscoveryContext<'_>, out: &mut Vec<Rule
                 return WalkState::Skip;
             }
 
+            // Zig `.zig-cache/` (sibling `build.zig`)
+            if name == ".zig-cache" && is_real_file(&parent.join("build.zig")) {
+                let cand = RuleCandidate::new(
+                    "build.zig.cache",
+                    project_label(".zig-cache", parent),
+                    Category::ProjectBuilds,
+                    RiskTier::SafeRebuildable,
+                    path,
+                    CleanStrategy::Trash,
+                )
+                .with_project_root(parent)
+                .with_scan_root(&scan_root)
+                .with_tags(["build", "zig"])
+                .with_active_processes(["zig", "zls"]);
+                if let Ok(mut guard) = collected_ref.lock() {
+                    guard.push(cand);
+                }
+                return WalkState::Skip;
+            }
+
+            // CMake `cmake-build-*` (sibling `CMakeLists.txt`)
+            if name.starts_with("cmake-build-") && is_real_file(&parent.join("CMakeLists.txt")) {
+                let cand = RuleCandidate::new(
+                    "build.cmake.output",
+                    project_label(name, parent),
+                    Category::ProjectBuilds,
+                    RiskTier::SafeRebuildable,
+                    path,
+                    CleanStrategy::Trash,
+                )
+                .with_project_root(parent)
+                .with_scan_root(&scan_root)
+                .with_tags(["build", "cmake", "cpp"])
+                .with_active_processes([
+                    "cmake", "ninja", "make", "clang", "clang++", "gcc", "g++", "clion",
+                ]);
+                if let Ok(mut guard) = collected_ref.lock() {
+                    guard.push(cand);
+                }
+                return WalkState::Skip;
+            }
+
+            // Dart / Flutter `.dart_tool/` (sibling `pubspec.yaml`)
+            if name == ".dart_tool" && is_real_file(&parent.join("pubspec.yaml")) {
+                let cand = RuleCandidate::new(
+                    "build.dart.tool_cache",
+                    project_label(".dart_tool", parent),
+                    Category::ProjectBuilds,
+                    RiskTier::SafeRebuildable,
+                    path,
+                    CleanStrategy::Trash,
+                )
+                .with_project_root(parent)
+                .with_scan_root(&scan_root)
+                .with_tags(["build", "dart", "flutter"])
+                .with_active_processes(["dart", "flutter"]);
+                if let Ok(mut guard) = collected_ref.lock() {
+                    guard.push(cand);
+                }
+                return WalkState::Skip;
+            }
+
             // Cypress media outputs (`cypress/videos`, `cypress/screenshots`) — NEVER `cypress/fixtures`!
             if name == "cypress" {
                 if has_test_project_marker(parent) {
@@ -546,14 +612,21 @@ fn detect_project_local_artifacts(ctx: &DiscoveryContext<'_>, out: &mut Vec<Rule
         out.append(&mut guard);
     }
 
-    // Discover git worktrees via `git worktree list --porcelain` (GIT_OPTIONAL_LOCKS=0)
+    // Discover git worktrees via `git worktree list --porcelain` (GIT_OPTIONAL_LOCKS=0) in parallel.
     if let Ok(repos) = git_repos.into_inner() {
-        for repo in repos {
-            if ctx.cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            inspect_repo_git_worktrees(&repo, out);
-        }
+        let repos_vec: Vec<PathBuf> = repos.into_iter().collect();
+        let wt_candidates: Vec<RuleCandidate> = repos_vec
+            .par_iter()
+            .flat_map_iter(|repo| {
+                if ctx.cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let mut local = Vec::new();
+                inspect_repo_git_worktrees(repo, &mut local);
+                local
+            })
+            .collect();
+        out.extend(wt_candidates);
     }
 }
 
@@ -919,7 +992,7 @@ fn detect_global_build_caches(
     }
 }
 
-/// macOS Xcode DerivedData, DeviceSupport, CoreSimulator Caches (T1), and Archives (T2).
+/// macOS Xcode, CoreSimulator, CocoaPods, and Carthage build caches (T1) plus Archives (T2).
 fn detect_xcode(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCandidate>) {
     if os != TargetOs::MacOs {
         return;
@@ -929,7 +1002,9 @@ fn detect_xcode(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCand
     };
     let procs = ["Xcode", "xcodebuild", "Simulator", "swift"];
     let dev = home.join("Library").join("Developer");
+    let caches = home.join("Library").join("Caches");
     let xcode = dev.join("Xcode");
+    let core_sim = dev.join("CoreSimulator");
 
     for (path, rule_id, label, risk) in [
         (
@@ -951,15 +1026,31 @@ fn detect_xcode(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCand
             RiskTier::SafeRebuildable,
         ),
         (
-            dev.join("CoreSimulator").join("Caches"),
+            xcode.join("tvOS DeviceSupport"),
+            "build.xcode.tvos_device_support",
+            "Xcode tvOS DeviceSupport",
+            RiskTier::SafeRebuildable,
+        ),
+        (
+            xcode.join("visionOS DeviceSupport"),
+            "build.xcode.visionos_device_support",
+            "Xcode visionOS DeviceSupport",
+            RiskTier::SafeRebuildable,
+        ),
+        (
+            caches.join("com.apple.dt.Xcode"),
+            "build.xcode.app_cache",
+            "Xcode application cache (com.apple.dt.Xcode)",
+            RiskTier::SafeRebuildable,
+        ),
+        (
+            core_sim.join("Caches"),
             "build.xcode.simulator_caches",
             "Xcode CoreSimulator Caches",
             RiskTier::SafeRebuildable,
         ),
         (
-            home.join("Library")
-                .join("Caches")
-                .join("org.swift.swiftpm"),
+            caches.join("org.swift.swiftpm"),
             "build.xcode.swiftpm_cache",
             "Swift Package Manager cache",
             RiskTier::SafeRebuildable,
@@ -986,6 +1077,222 @@ fn detect_xcode(ctx: &DiscoveryContext<'_>, os: TargetOs, out: &mut Vec<RuleCand
                 cand = cand.with_selected_by_default(false);
             }
             out.push(cand);
+        }
+    }
+
+    // CocoaPods download cache (`~/Library/Caches/CocoaPods`) -> T1
+    let cocoapods = caches.join("CocoaPods");
+    if is_real_dir(&cocoapods) {
+        out.push(
+            RuleCandidate::new(
+                "build.cocoapods.cache",
+                "CocoaPods download cache",
+                Category::ProjectBuilds,
+                RiskTier::SafeRebuildable,
+                cocoapods,
+                CleanStrategy::Trash,
+            )
+            .with_tags(["build", "cocoapods", "ios", "macos"])
+            .with_active_processes(["pod", "xcodebuild", "Xcode"]),
+        );
+    }
+
+    // Carthage build cache (`~/Library/Caches/org.carthage.CarthageKit`) -> T1
+    let carthage = caches.join("org.carthage.CarthageKit");
+    if is_real_dir(&carthage) {
+        out.push(
+            RuleCandidate::new(
+                "build.carthage.cache",
+                "Carthage build cache",
+                Category::ProjectBuilds,
+                RiskTier::SafeRebuildable,
+                carthage,
+                CleanStrategy::Trash,
+            )
+            .with_tags(["build", "carthage", "ios", "macos"])
+            .with_active_processes(["carthage", "xcodebuild", "Xcode"]),
+        );
+    }
+
+    // Unavailable CoreSimulator devices -> T1 DelegateCli (`xcrun simctl delete unavailable`),
+    // emitted ONLY when CoreSimulator exists (virtual so we never over-count active simulators).
+    if is_real_dir(&core_sim.join("Devices")) || is_real_dir(&core_sim) {
+        out.push(
+            RuleCandidate::new(
+                "build.xcode.simulators_unavailable",
+                "Xcode unavailable simulators (xcrun simctl delete unavailable)",
+                Category::ProjectBuilds,
+                RiskTier::SafeRebuildable,
+                PathBuf::from("xcode://simctl-unavailable"),
+                CleanStrategy::DelegateCli {
+                    program: "xcrun".to_string(),
+                    args: vec![
+                        "simctl".to_string(),
+                        "delete".to_string(),
+                        "unavailable".to_string(),
+                    ],
+                    preview_cmd: "xcrun simctl delete unavailable".to_string(),
+                },
+            )
+            .with_display_path("xcode://simctl-unavailable (xcrun simctl)")
+            .with_tags(["build", "xcode", "simulator", "macos"])
+            .with_active_processes(procs)
+            .with_virtual(true),
+        );
+    }
+}
+
+/// Android build/tool caches (`~/.android/{build-cache,cache}` T1) & emulator snapshots
+/// (`~/.android/avd/*.avd/snapshots` T2). Strictly protects `debug.keystore` & `adbkey*`!
+fn detect_android(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
+    let defaults = ctx
+        .paths
+        .home_dir()
+        .map(|h| vec![h.join(".android")])
+        .unwrap_or_default();
+    let android_homes = resolve_env_or_defaults(ctx.paths, &["ANDROID_USER_HOME"], defaults);
+
+    let mut avd_roots = Vec::new();
+    for android_home in &android_homes {
+        if !is_real_dir(android_home) {
+            continue;
+        }
+        for (sub, rule_id, label) in [
+            (
+                "build-cache",
+                "build.android.build_cache",
+                "Android build cache",
+            ),
+            ("cache", "build.android.cache", "Android SDK / tool cache"),
+        ] {
+            let dir = android_home.join(sub);
+            if is_real_dir(&dir) {
+                out.push(
+                    RuleCandidate::new(
+                        rule_id,
+                        label,
+                        Category::ProjectBuilds,
+                        RiskTier::SafeRebuildable,
+                        dir,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["build", "android"])
+                    .with_active_processes(["gradle", "java", "adb", "studio"]),
+                );
+            }
+        }
+        avd_roots.push(android_home.join("avd"));
+    }
+
+    for avd_root in resolve_env_or_defaults(ctx.paths, &["ANDROID_AVD_HOME"], avd_roots) {
+        if !is_real_dir(&avd_root) {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&avd_root) {
+            for entry in entries.flatten() {
+                let avd_dir = entry.path();
+                if !is_real_dir(&avd_dir) {
+                    continue;
+                }
+                let avd_name = entry.file_name().to_string_lossy().into_owned();
+                if !avd_name.to_ascii_lowercase().ends_with(".avd") {
+                    continue;
+                }
+                let snapshots = avd_dir.join("snapshots");
+                if is_real_dir(&snapshots) {
+                    out.push(
+                        RuleCandidate::new(
+                            "build.android.avd_snapshots",
+                            format!("Android emulator snapshots ({avd_name})"),
+                            Category::ProjectBuilds,
+                            RiskTier::CautionHistory,
+                            snapshots,
+                            CleanStrategy::Trash,
+                        )
+                        .with_tags(["build", "android", "emulator", "history"])
+                        .with_active_processes([
+                            "qemu-system-x86_64",
+                            "qemu-system-aarch64",
+                            "emulator",
+                            "studio",
+                        ])
+                        .with_selected_by_default(false),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Rustup transient caches (`$RUSTUP_HOME/{downloads,tmp}` T1) and installed toolchains
+/// (`$RUSTUP_HOME/toolchains/*` T3 `AdvisoryOnly` with honest physical size & `reclaimable_now_bytes = 0`).
+fn detect_rustup(ctx: &DiscoveryContext<'_>, out: &mut Vec<RuleCandidate>) {
+    let defaults = ctx
+        .paths
+        .home_dir()
+        .map(|h| vec![h.join(".rustup")])
+        .unwrap_or_default();
+    let procs = ["rustup", "cargo", "rustc", "rust-analyzer"];
+
+    for rustup_home in resolve_env_or_defaults(ctx.paths, &["RUSTUP_HOME"], defaults) {
+        if !is_real_dir(&rustup_home) {
+            continue;
+        }
+
+        for (sub, rule_id, label) in [
+            (
+                "downloads",
+                "build.rustup.downloads",
+                "Rustup download cache",
+            ),
+            ("tmp", "build.rustup.tmp", "Rustup temporary staging files"),
+        ] {
+            let dir = rustup_home.join(sub);
+            if is_real_dir(&dir) {
+                out.push(
+                    RuleCandidate::new(
+                        rule_id,
+                        label,
+                        Category::ProjectBuilds,
+                        RiskTier::SafeRebuildable,
+                        dir,
+                        CleanStrategy::Trash,
+                    )
+                    .with_tags(["build", "rust", "rustup"])
+                    .with_active_processes(procs),
+                );
+            }
+        }
+
+        let toolchains_dir = rustup_home.join("toolchains");
+        if is_real_dir(&toolchains_dir)
+            && let Ok(entries) = fs::read_dir(&toolchains_dir)
+        {
+            for entry in entries.flatten() {
+                let tc_dir = entry.path();
+                if !is_real_dir(&tc_dir) {
+                    continue;
+                }
+                let tc_name = entry.file_name().to_string_lossy().into_owned();
+                let (size, mtime) = measure_advisory_dir(&tc_dir, ctx.mount_guard, ctx.cancel);
+                out.push(
+                    RuleCandidate::new(
+                        "build.rustup.toolchain",
+                        format!("Rustup toolchain ({tc_name} — advisory)"),
+                        Category::ProjectBuilds,
+                        RiskTier::HighRiskExternal,
+                        tc_dir,
+                        CleanStrategy::AdvisoryOnly {
+                            guidance_key: "generic_advisory".to_string(),
+                        },
+                    )
+                    .with_tags(["build", "rust", "rustup", "toolchain", "advisory"])
+                    .with_active_processes(procs)
+                    .with_precomputed_size(size)
+                    .with_precomputed_mtime_ms(mtime)
+                    .with_selected_by_default(false),
+                );
+            }
         }
     }
 }
@@ -1509,5 +1816,281 @@ prunable gitdir file points to non-existent location
             prune.strategy,
             CleanStrategy::DelegateCli { ref args, .. } if args.iter().any(|a| a == "prune")
         ));
+    }
+
+    #[test]
+    fn xcode_cocoapods_carthage_android_rustup_and_zig_cmake_dart_detected() {
+        let tmp = TempDir::new().unwrap();
+        let rustup_home = tmp.path().join("rustup-home");
+        let provider = StaticPathProvider::from_root(tmp.path())
+            .with_env("RUSTUP_HOME", rustup_home.to_string_lossy());
+
+        // macOS Xcode expansions + CocoaPods + Carthage + CoreSimulator
+        let caches = provider.home.join("Library").join("Caches");
+        let dev = provider.home.join("Library").join("Developer");
+        let tvos = dev.join("Xcode").join("tvOS DeviceSupport");
+        let visionos = dev.join("Xcode").join("visionOS DeviceSupport");
+        let xcode_cache = caches.join("com.apple.dt.Xcode");
+        let cocoapods = caches.join("CocoaPods");
+        let carthage = caches.join("org.carthage.CarthageKit");
+        let sim_devices = dev.join("CoreSimulator").join("Devices");
+        for dir in [
+            &tvos,
+            &visionos,
+            &xcode_cache,
+            &cocoapods,
+            &carthage,
+            &sim_devices,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // Android (~/.android/{build-cache,cache,avd/*.avd/snapshots}) + protected debug.keystore & adbkey
+        let android_home = provider.home.join(".android");
+        let android_bc = android_home.join("build-cache");
+        let android_cache = android_home.join("cache");
+        let avd_dir = android_home.join("avd").join("Pixel_8.avd");
+        let avd_snaps = avd_dir.join("snapshots");
+        fs::create_dir_all(&android_bc).unwrap();
+        fs::create_dir_all(&android_cache).unwrap();
+        fs::create_dir_all(&avd_snaps).unwrap();
+        fs::write(android_home.join("debug.keystore"), b"keystore-secret").unwrap();
+        fs::write(android_home.join("adbkey"), b"private-key").unwrap();
+        fs::write(android_home.join("adbkey.pub"), b"public-key").unwrap();
+
+        // Rustup ($RUSTUP_HOME/{downloads,tmp,toolchains/*}) + protected settings.toml
+        let rustup_dl = rustup_home.join("downloads");
+        let rustup_tmp = rustup_home.join("tmp");
+        let rustup_tc = rustup_home
+            .join("toolchains")
+            .join("stable-aarch64-apple-darwin");
+        fs::create_dir_all(&rustup_dl).unwrap();
+        fs::create_dir_all(&rustup_tmp).unwrap();
+        fs::create_dir_all(&rustup_tc).unwrap();
+        fs::write(rustup_tc.join("rustc.bin"), vec![1u8; 4096]).unwrap();
+        fs::write(
+            rustup_home.join("settings.toml"),
+            b"default_toolchain = \"stable\"",
+        )
+        .unwrap();
+
+        // Project-local: .zig-cache, cmake-build-debug, .dart_tool (with and without sibling markers)
+        let projects = provider.home.join("Projects");
+        let zig_proj = projects.join("zig-app");
+        fs::create_dir_all(zig_proj.join(".zig-cache")).unwrap();
+        fs::write(zig_proj.join("build.zig"), b"const std = @import(\"std\");").unwrap();
+
+        let cmake_proj = projects.join("cpp-app");
+        fs::create_dir_all(cmake_proj.join("cmake-build-debug")).unwrap();
+        fs::write(
+            cmake_proj.join("CMakeLists.txt"),
+            b"cmake_minimum_required(VERSION 3.20)",
+        )
+        .unwrap();
+
+        let dart_proj = projects.join("flutter-app");
+        fs::create_dir_all(dart_proj.join(".dart_tool")).unwrap();
+        fs::write(dart_proj.join("pubspec.yaml"), b"name: demo").unwrap();
+
+        // Marker-less dirs MUST NOT match
+        let stray = projects.join("stray");
+        fs::create_dir_all(stray.join(".zig-cache")).unwrap();
+        fs::create_dir_all(stray.join("cmake-build-release")).unwrap();
+        fs::create_dir_all(stray.join(".dart_tool")).unwrap();
+
+        let mut cfg = AppConfig::default_for_provider(&provider);
+        cfg.scan_roots = vec![projects];
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        let items = ProjectBuildDetector::for_os(TargetOs::MacOs).detect(&ctx);
+
+        for p in [&tvos, &visionos, &xcode_cache, &cocoapods, &carthage] {
+            assert_eq!(
+                items.iter().find(|c| &c.path == p).unwrap().risk_tier,
+                RiskTier::SafeRebuildable
+            );
+        }
+        let sim_unavail = items
+            .iter()
+            .find(|c| c.rule_id == "build.xcode.simulators_unavailable")
+            .unwrap();
+        assert_eq!(sim_unavail.risk_tier, RiskTier::SafeRebuildable);
+        assert!(sim_unavail.is_virtual);
+        assert_eq!(
+            sim_unavail.strategy,
+            CleanStrategy::DelegateCli {
+                program: "xcrun".to_string(),
+                args: vec![
+                    "simctl".to_string(),
+                    "delete".to_string(),
+                    "unavailable".to_string(),
+                ],
+                preview_cmd: "xcrun simctl delete unavailable".to_string(),
+            }
+        );
+
+        // Android
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == android_bc)
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == android_cache)
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == avd_snaps)
+                .unwrap()
+                .risk_tier,
+            RiskTier::CautionHistory
+        );
+        assert!(!items.iter().any(|c| c.path == android_home));
+        assert!(
+            !items
+                .iter()
+                .any(|c| c.path == android_home.join("debug.keystore"))
+        );
+        assert!(!items.iter().any(|c| c.path == android_home.join("adbkey")));
+        assert!(
+            !items
+                .iter()
+                .any(|c| c.path == android_home.join("adbkey.pub"))
+        );
+        assert!(!items.iter().any(|c| c.path == avd_dir));
+
+        // Rustup
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == rustup_dl)
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == rustup_tmp)
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        let tc = items.iter().find(|c| c.path == rustup_tc).unwrap();
+        assert_eq!(tc.risk_tier, RiskTier::HighRiskExternal);
+        assert_eq!(
+            tc.strategy,
+            CleanStrategy::AdvisoryOnly {
+                guidance_key: "generic_advisory".to_string(),
+            }
+        );
+        assert_eq!(tc.selected_by_default, Some(false));
+        let tc_size = tc.precomputed_size.unwrap();
+        assert_eq!(tc_size.reclaimable_now_bytes, 0);
+        assert!(tc_size.logical_bytes >= 4096);
+        assert!(
+            !items
+                .iter()
+                .any(|c| c.path == rustup_home.join("settings.toml"))
+        );
+
+        // Project-local Zig / CMake / Dart
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == zig_proj.join(".zig-cache"))
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == cmake_proj.join("cmake-build-debug"))
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|c| c.path == dart_proj.join(".dart_tool"))
+                .unwrap()
+                .risk_tier,
+            RiskTier::SafeRebuildable
+        );
+        assert!(!items.iter().any(|c| c.path == stray.join(".zig-cache")));
+        assert!(
+            !items
+                .iter()
+                .any(|c| c.path == stray.join("cmake-build-release"))
+        );
+        assert!(!items.iter().any(|c| c.path == stray.join(".dart_tool")));
+
+        // On Linux, macOS-only Xcode/CocoaPods/Carthage MUST NOT be emitted
+        let linux_items = ProjectBuildDetector::for_os(TargetOs::Linux).detect(&ctx);
+        assert!(!linux_items.iter().any(|c| c.path == cocoapods));
+        assert!(!linux_items.iter().any(|c| c.path == carthage));
+        assert!(
+            !linux_items
+                .iter()
+                .any(|c| c.rule_id == "build.xcode.simulators_unavailable")
+        );
+    }
+
+    #[test]
+    fn parallel_git_worktree_inspection_discovers_worktrees_across_multiple_repos() {
+        let tmp = TempDir::new().unwrap();
+        let projects = tmp.path().join("home").join("Projects");
+
+        let mut expected_wts = Vec::new();
+        for idx in 1..=2 {
+            let repo = projects.join(format!("repo-{idx}"));
+            fs::create_dir_all(&repo).unwrap();
+            fs::write(repo.join("README.md"), b"hello").unwrap();
+            run_git(&repo, &["init", "-q"]);
+            run_git(&repo, &["add", "README.md"]);
+            run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+            let wt = tmp.path().join(format!("wt-repo-{idx}"));
+            run_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("branch-{idx}"),
+                    wt.to_str().unwrap(),
+                ],
+            );
+            expected_wts.push(dunce::canonicalize(&wt).unwrap());
+        }
+
+        let provider = StaticPathProvider::from_root(tmp.path());
+        let mut cfg = AppConfig::default_for_provider(&provider);
+        cfg.scan_roots = vec![projects];
+        let opts = ScanOptions::default();
+        let mg = MountGuard::empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = test_ctx(&provider, &cfg, &opts, &mg, &cancel);
+
+        let items = ProjectBuildDetector::for_os(TargetOs::Linux).detect(&ctx);
+        for wt_canon in expected_wts {
+            assert!(items.iter().any(|c| c.rule_id == "build.git.worktree"
+                && dunce::canonicalize(&c.path).ok().as_ref() == Some(&wt_canon)));
+        }
     }
 }

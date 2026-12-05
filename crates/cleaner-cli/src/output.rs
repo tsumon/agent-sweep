@@ -1,13 +1,284 @@
-//! Human-readable tabular formatters and exact JSON serializers for the AgentSweep CLI.
+//! Human-readable tabular formatters, zero-dep ANSI color palette, and exact JSON serializers
+//! for the AgentSweep CLI.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
 
 use cleaner_core::{
     AuditEntry, Category, CleanStrategy, DeleteMode, DoctorReport, ExecutionItemStatus,
-    ExecutionReport, PlanManifest, RiskTier, SafetyStatus, ScanReport, UndoReport,
+    ExecutionReport, ItemChildrenReport, PlanManifest, PresetId, RiskTier, SafetyStatus,
+    SavingsStats, ScanReport, UndoReport,
 };
 use serde::Serialize;
+
+const ANSI_RESET: &str = "\x1b[0m";
+const ANSI_BOLD: &str = "\x1b[1m";
+const ANSI_DIM: &str = "\x1b[2m";
+const ANSI_RED: &str = "\x1b[31m";
+const ANSI_GREEN: &str = "\x1b[32m";
+const ANSI_YELLOW: &str = "\x1b[33m";
+const ANSI_CYAN: &str = "\x1b[36m";
+const ANSI_BOLD_RED: &str = "\x1b[1;31m";
+const ANSI_BOLD_GREEN: &str = "\x1b[1;32m";
+const ANSI_BOLD_CYAN: &str = "\x1b[1;36m";
+
+const INSPECT_BAR_WIDTH: usize = 16;
+const STATS_BAR_WIDTH: usize = 20;
+const MAX_DAILY_TREND_DAYS: usize = 14;
+
+/// CLI color mode selection corresponding to `--color <auto|always|never>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// Pure, deterministic color enablement resolver honoring CLI flags, `NO_COLOR`,
+/// `CLICOLOR_FORCE`, and terminal detection.
+///
+/// Precedence:
+/// 1. `--no-color` or `--color never` -> disabled
+/// 2. `--color always` -> enabled
+/// 3. `NO_COLOR` (set and non-empty, per <https://no-color.org/>) -> disabled
+/// 4. `CLICOLOR_FORCE` (set, non-empty, and not `"0"`) -> enabled
+/// 5. `std::io::stdout().is_terminal()`
+pub fn resolve_color_enabled(
+    mode: ColorMode,
+    no_color_flag: bool,
+    env_no_color: Option<&str>,
+    env_clicolor_force: Option<&str>,
+    is_terminal: bool,
+) -> bool {
+    if no_color_flag {
+        return false;
+    }
+    match mode {
+        ColorMode::Never => false,
+        ColorMode::Always => true,
+        ColorMode::Auto => {
+            if env_no_color.is_some_and(|v| !v.is_empty()) {
+                return false;
+            }
+            if env_clicolor_force.is_some_and(|v| !v.is_empty() && v != "0") {
+                return true;
+            }
+            is_terminal
+        }
+    }
+}
+
+/// Zero-dependency ANSI SGR color styling helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    enabled: bool,
+}
+
+impl Palette {
+    /// Creates a palette with explicit color enablement.
+    pub const fn new(enabled: bool) -> Self {
+        Self { enabled }
+    }
+
+    /// Creates a plain (no-ANSI) palette.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn plain() -> Self {
+        Self { enabled: false }
+    }
+
+    /// Creates an ANSI-colored palette.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn colored() -> Self {
+        Self { enabled: true }
+    }
+
+    /// Resolves palette enablement from CLI flags, process environment, and stdout TTY detection.
+    pub fn resolve(mode: ColorMode, no_color_flag: bool) -> Self {
+        let env_no_color = std::env::var("NO_COLOR").ok();
+        let env_clicolor_force = std::env::var("CLICOLOR_FORCE").ok();
+        let enabled = resolve_color_enabled(
+            mode,
+            no_color_flag,
+            env_no_color.as_deref(),
+            env_clicolor_force.as_deref(),
+            io::stdout().is_terminal(),
+        );
+        Self::new(enabled)
+    }
+
+    fn paint(self, code: &str, text: &str) -> String {
+        if self.enabled && !text.is_empty() {
+            format!("{code}{text}{ANSI_RESET}")
+        } else {
+            text.to_string()
+        }
+    }
+
+    pub fn header(self, text: &str) -> String {
+        self.paint(ANSI_BOLD_CYAN, text)
+    }
+
+    pub fn bold(self, text: &str) -> String {
+        self.paint(ANSI_BOLD, text)
+    }
+
+    pub fn dim(self, text: &str) -> String {
+        self.paint(ANSI_DIM, text)
+    }
+
+    pub fn green(self, text: &str) -> String {
+        self.paint(ANSI_GREEN, text)
+    }
+
+    pub fn bold_green(self, text: &str) -> String {
+        self.paint(ANSI_BOLD_GREEN, text)
+    }
+
+    pub fn yellow(self, text: &str) -> String {
+        self.paint(ANSI_YELLOW, text)
+    }
+
+    pub fn red(self, text: &str) -> String {
+        self.paint(ANSI_RED, text)
+    }
+
+    pub fn bold_red(self, text: &str) -> String {
+        self.paint(ANSI_BOLD_RED, text)
+    }
+
+    pub fn cyan(self, text: &str) -> String {
+        self.paint(ANSI_CYAN, text)
+    }
+
+    /// Styles a `RiskTier` badge (`[T1]` green, `[T2]` yellow, `[T3]` red).
+    pub fn risk_tier(self, tier: RiskTier) -> String {
+        let badge = risk_tier_badge(tier);
+        match tier {
+            RiskTier::SafeRebuildable => self.green(badge),
+            RiskTier::CautionHistory => self.yellow(badge),
+            RiskTier::HighRiskExternal => self.red(badge),
+        }
+    }
+
+    /// Styles a `SafetyStatus` verdict (`ALLOW` green, `WARN` yellow, `BLOCK` red).
+    pub fn safety_status(self, status: SafetyStatus) -> String {
+        let badge = safety_badge(status);
+        match status {
+            SafetyStatus::Allow => self.green(badge),
+            SafetyStatus::Warn => self.yellow(badge),
+            SafetyStatus::Block => self.red(badge),
+        }
+    }
+
+    /// Styles an `ExecutionItemStatus` badge.
+    pub fn execution_status(self, status: ExecutionItemStatus) -> String {
+        let label = execution_status_label(status);
+        match status {
+            ExecutionItemStatus::Trashed
+            | ExecutionItemStatus::Deleted
+            | ExecutionItemStatus::Delegated => self.green(label),
+            ExecutionItemStatus::Skipped => self.yellow(label),
+            ExecutionItemStatus::Failed => self.red(label),
+        }
+    }
+
+    /// Styles an audit history status string.
+    pub fn history_status(self, status: &str) -> String {
+        let upper = status.to_ascii_uppercase();
+        match status.to_ascii_lowercase().as_str() {
+            "trashed" | "deleted" | "delegated" | "restored" => self.green(&upper),
+            "skipped" | "started" => self.yellow(&upper),
+            "failed" => self.red(&upper),
+            _ => upper,
+        }
+    }
+
+    /// Styles a System Doctor tool availability status.
+    pub fn doctor_tool_status(self, available: bool) -> String {
+        if available {
+            self.green("OK")
+        } else {
+            self.yellow("MISSING")
+        }
+    }
+
+    /// Styles a System Doctor notice severity tag.
+    pub fn doctor_severity(self, severity: &str) -> String {
+        let upper = severity.to_ascii_uppercase();
+        match severity.to_ascii_lowercase().as_str() {
+            "error" | "critical" => self.red(&upper),
+            "warn" | "warning" => self.yellow(&upper),
+            _ => self.cyan(&upper),
+        }
+    }
+
+    /// Renders a proportional fixed-width ASCII block bar (`███░░`) with optional ANSI styling.
+    pub fn ascii_bar(self, value: u64, total: u64, width: usize) -> String {
+        if width == 0 {
+            return String::new();
+        }
+        let filled = if total == 0 || value == 0 {
+            0
+        } else {
+            let ratio = (value as f64 / total as f64).clamp(0.0, 1.0);
+            let rounded = (ratio * width as f64).round() as usize;
+            rounded.clamp(1, width)
+        };
+        let empty = width.saturating_sub(filled);
+
+        let mut out = String::new();
+        if filled > 0 {
+            let blocks = "█".repeat(filled);
+            out.push_str(&self.cyan(&blocks));
+        }
+        if empty > 0 {
+            let track = "░".repeat(empty);
+            out.push_str(&self.dim(&track));
+        }
+        out
+    }
+}
+
+/// Strips ANSI CSI (`\x1b[...<final>`) escape sequences from `input`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq_ch in chars.by_ref() {
+                if ('@'..='~').contains(&seq_ch) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Returns the visible character column width of `input`, ignoring ANSI CSI escape sequences.
+pub fn visible_width(input: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq_ch in chars.by_ref() {
+                if ('@'..='~').contains(&seq_ch) {
+                    break;
+                }
+            }
+        } else {
+            count += 1;
+        }
+    }
+    count
+}
 
 /// JSON payload returned by `agent-sweep clean --dry-run --json`.
 /// Flattens the `PlanManifest` fields alongside `"dryRun": true`.
@@ -68,6 +339,15 @@ pub fn format_bytes(bytes: u64) -> String {
     };
 
     format!("{value:.decimals$} {}", UNITS[unit_idx])
+}
+
+/// Formats a percentage share (`value / total`) with one decimal place.
+pub fn format_share(value: u64, total: u64) -> String {
+    if total == 0 {
+        "0.0%".to_string()
+    } else {
+        format!("{:.1}%", (value as f64 / total as f64) * 100.0)
+    }
 }
 
 /// Formats a duration in milliseconds as a concise human-readable string.
@@ -171,31 +451,45 @@ pub const fn execution_status_label(status: ExecutionItemStatus) -> &'static str
 
 /// Renders a full human-readable `ScanReport` with category breakdown, reclaimable vs. shared
 /// hardlink totals, item table, safety reasons, and permission warnings.
-pub fn render_scan_report(report: &ScanReport) -> String {
+pub fn render_scan_report(
+    report: &ScanReport,
+    preset: Option<PresetId>,
+    palette: Palette,
+) -> String {
     let mut out = String::new();
 
-    let _ = writeln!(out, "AgentSweep Scan Report");
+    let _ = writeln!(out, "{}", palette.header("AgentSweep Scan Report"));
     let _ = writeln!(
         out,
         "  Scan ID:      {}  ({})",
         report.scan_id,
         format_duration(report.duration_ms)
     );
+    if let Some(preset_id) = preset {
+        let _ = writeln!(
+            out,
+            "  Preset:       {}  ({} matching item(s))",
+            palette.bold(preset_id.as_slug()),
+            report.items.len()
+        );
+    }
     let _ = writeln!(
         out,
         "  Physical:     {}{}",
-        format_bytes(report.totals.physical_bytes),
+        palette.bold(&format_bytes(report.totals.physical_bytes)),
         if report.totals.cow_estimated {
             "  (includes APFS/CoW estimate)"
         } else {
             ""
         }
     );
-    let _ = writeln!(
-        out,
-        "  Reclaimable:  {}",
-        format_bytes(report.totals.reclaimable_now_bytes)
-    );
+    let reclaimable_str = format_bytes(report.totals.reclaimable_now_bytes);
+    let reclaimable_styled = if report.totals.reclaimable_now_bytes > 0 {
+        palette.bold_green(&reclaimable_str)
+    } else {
+        palette.bold(&reclaimable_str)
+    };
+    let _ = writeln!(out, "  Reclaimable:  {reclaimable_styled}");
     let _ = writeln!(
         out,
         "  Shared Links: {}",
@@ -227,6 +521,7 @@ pub fn render_scan_report(report: &ScanReport) -> String {
         &["CATEGORY", "ITEMS", "PHYSICAL", "RECLAIMABLE", "SHARED"],
         &cat_rows,
         &[false, true, true, true, true],
+        palette,
     ));
 
     let _ = writeln!(out);
@@ -243,8 +538,8 @@ pub fn render_scan_report(report: &ScanReport) -> String {
                     "-".to_string()
                 };
                 vec![
-                    risk_tier_badge(item.risk_tier).to_string(),
-                    safety_badge(item.safety.status).to_string(),
+                    palette.risk_tier(item.risk_tier),
+                    palette.safety_status(item.safety.status),
                     format_bytes(item.size.reclaimable_now_bytes),
                     shared,
                     strategy_label(&item.strategy),
@@ -263,6 +558,7 @@ pub fn render_scan_report(report: &ScanReport) -> String {
             ],
             &item_rows,
             &[false, false, true, true, false, false],
+            palette,
         ));
 
         let blocked_or_warned: Vec<_> = report
@@ -272,9 +568,13 @@ pub fn render_scan_report(report: &ScanReport) -> String {
             .collect();
         if !blocked_or_warned.is_empty() {
             let _ = writeln!(out);
-            let _ = writeln!(out, "Safety Notes ({}):", blocked_or_warned.len());
+            let _ = writeln!(
+                out,
+                "{}",
+                palette.bold(&format!("Safety Notes ({}):", blocked_or_warned.len()))
+            );
             for item in blocked_or_warned {
-                let badge = safety_badge(item.safety.status);
+                let badge = palette.safety_status(item.safety.status);
                 let path = middle_truncate(&item.display_path, 48);
                 for reason in &item.safety.reasons {
                     let _ = writeln!(
@@ -289,7 +589,7 @@ pub fn render_scan_report(report: &ScanReport) -> String {
 
     if !report.warnings.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "Warnings:");
+        let _ = writeln!(out, "{}", palette.yellow("Warnings:"));
         for warning in &report.warnings {
             let _ = writeln!(out, "  - {warning}");
         }
@@ -308,14 +608,18 @@ pub fn render_scan_report(report: &ScanReport) -> String {
 }
 
 /// Renders a clear dry-run preview table for a `PlanManifest`.
-pub fn render_dry_run_preview(plan: &PlanManifest) -> String {
+pub fn render_dry_run_preview(plan: &PlanManifest, palette: Palette) -> String {
     let mut out = String::new();
     let mode_desc = match plan.mode {
-        DeleteMode::Trash => "Trash (reversible)",
-        DeleteMode::Permanent => "PERMANENT (irreversible)",
+        DeleteMode::Trash => palette.green("Trash (reversible)"),
+        DeleteMode::Permanent => palette.bold_red("PERMANENT (irreversible)"),
     };
 
-    let _ = writeln!(out, "AgentSweep Dry-Run Preview (NO files modified)");
+    let _ = writeln!(
+        out,
+        "{}",
+        palette.header("AgentSweep Dry-Run Preview (NO files modified)")
+    );
     let _ = writeln!(out, "  Plan ID:       {}", plan.plan_id);
     let _ = writeln!(out, "  Created At:    {}", plan.created_at);
     let _ = writeln!(out, "  Delete Mode:   {mode_desc}");
@@ -323,7 +627,7 @@ pub fn render_dry_run_preview(plan: &PlanManifest) -> String {
     let _ = writeln!(
         out,
         "  Reclaimable:   {}",
-        format_bytes(plan.total_reclaimable_bytes)
+        palette.bold(&format_bytes(plan.total_reclaimable_bytes))
     );
     let _ = writeln!(
         out,
@@ -353,8 +657,8 @@ pub fn render_dry_run_preview(plan: &PlanManifest) -> String {
                     .to_string_lossy()
                     .into_owned();
                 vec![
-                    risk_tier_badge(item.risk_tier).to_string(),
-                    safety_badge(item.safety.status).to_string(),
+                    palette.risk_tier(item.risk_tier),
+                    palette.safety_status(item.safety.status),
                     delete_mode_label(item.mode).to_string(),
                     format_bytes(item.size.reclaimable_now_bytes),
                     shared,
@@ -375,6 +679,7 @@ pub fn render_dry_run_preview(plan: &PlanManifest) -> String {
             ],
             &rows,
             &[false, false, false, true, true, false, false],
+            palette,
         ));
     }
 
@@ -389,7 +694,14 @@ pub fn render_dry_run_preview(plan: &PlanManifest) -> String {
         .collect();
     if !delegated_cmds.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "Delegated CLI Commands ({}):", delegated_cmds.len());
+        let _ = writeln!(
+            out,
+            "{}",
+            palette.bold(&format!(
+                "Delegated CLI Commands ({}):",
+                delegated_cmds.len()
+            ))
+        );
         for cmd in delegated_cmds {
             let _ = writeln!(out, "  $ {cmd}");
         }
@@ -402,9 +714,9 @@ pub fn render_dry_run_preview(plan: &PlanManifest) -> String {
         .collect();
     if !flagged.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "Blocked / Warning Details:");
+        let _ = writeln!(out, "{}", palette.bold("Blocked / Warning Details:"));
         for item in flagged {
-            let badge = safety_badge(item.safety.status);
+            let badge = palette.safety_status(item.safety.status);
             let path = middle_truncate(
                 &dunce::simplified(&item.canonical_path).to_string_lossy(),
                 48,
@@ -439,13 +751,19 @@ pub fn render_dry_run_preview(plan: &PlanManifest) -> String {
 }
 
 /// Renders an `ExecutionReport` after `agent-sweep clean --yes`.
-pub fn render_execution_report(report: &ExecutionReport) -> String {
+pub fn render_execution_report(report: &ExecutionReport, palette: Palette) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "AgentSweep Clean Summary");
+    let _ = writeln!(out, "{}", palette.header("AgentSweep Clean Summary"));
     let _ = writeln!(out, "  Run ID:       {}", report.run_id);
     let _ = writeln!(out, "  Plan ID:      {}", report.plan_id);
     let _ = writeln!(out, "  Completed At: {}", report.completed_at);
-    let _ = writeln!(out, "  Freed Space:  {}", format_bytes(report.freed_bytes));
+    let freed_str = format_bytes(report.freed_bytes);
+    let freed_styled = if report.freed_bytes > 0 {
+        palette.bold_green(&freed_str)
+    } else {
+        palette.bold(&freed_str)
+    };
+    let _ = writeln!(out, "  Freed Space:  {freed_styled}");
     let _ = writeln!(
         out,
         "  Outcomes:     {} succeeded, {} skipped, {} failed",
@@ -465,7 +783,7 @@ pub fn render_execution_report(report: &ExecutionReport) -> String {
                     .map(|s| middle_truncate(s.lines().next().unwrap_or(s), 44))
                     .unwrap_or_else(|| "-".to_string());
                 vec![
-                    execution_status_label(r.status).to_string(),
+                    palette.execution_status(r.status),
                     format_bytes(r.freed_bytes),
                     middle_truncate(&r.path, 52),
                     note,
@@ -476,6 +794,7 @@ pub fn render_execution_report(report: &ExecutionReport) -> String {
             &["STATUS", "FREED", "PATH", "NOTE"],
             &rows,
             &[false, true, false, false],
+            palette,
         ));
     }
 
@@ -495,10 +814,225 @@ pub fn render_execution_report(report: &ExecutionReport) -> String {
     out
 }
 
-/// Renders the configured whitelist paths and glob patterns.
-pub fn render_whitelist(paths: &[PathBuf], globs: &[String]) -> String {
+/// Renders a bounded read-only `ItemChildrenReport` with proportional ASCII bars, file counts,
+/// and an explicit `Other N items` overflow/truncation breakdown.
+pub fn render_inspect_report(path: &Path, report: &ItemChildrenReport, palette: Palette) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "Whitelisted Paths ({}):", paths.len());
+    let _ = writeln!(out, "{}", palette.header("AgentSweep Path Inspector"));
+    let _ = writeln!(out, "  Path:        {}", dunce::simplified(path).display());
+    let _ = writeln!(
+        out,
+        "  Total Size:  {}",
+        palette.bold(&format_bytes(report.total_physical_bytes))
+    );
+    let _ = writeln!(
+        out,
+        "  Children:    {}{}",
+        report.total_children_count,
+        if report.truncated {
+            "  (truncated)"
+        } else {
+            ""
+        }
+    );
+
+    let _ = writeln!(out);
+    if report.children.is_empty() && report.other_count == 0 {
+        let _ = writeln!(out, "No measurable children found.");
+        return out;
+    }
+
+    let mut rows: Vec<Vec<String>> = report
+        .children
+        .iter()
+        .map(|child| {
+            let kind = if child.is_dir {
+                palette.cyan("DIR")
+            } else {
+                palette.dim("FILE")
+            };
+            vec![
+                kind,
+                middle_truncate(&child.name, 42),
+                format_bytes(child.physical_bytes),
+                format_share(child.physical_bytes, report.total_physical_bytes),
+                palette.ascii_bar(
+                    child.physical_bytes,
+                    report.total_physical_bytes,
+                    INSPECT_BAR_WIDTH,
+                ),
+                child.file_count.to_string(),
+            ]
+        })
+        .collect();
+
+    if report.other_count > 0 {
+        let noun = if report.other_count == 1 {
+            "item"
+        } else {
+            "items"
+        };
+        let other_label = format!("Other {} {noun}", report.other_count);
+        let other_size = if report.other_bytes > 0 {
+            format_bytes(report.other_bytes)
+        } else {
+            "-".to_string()
+        };
+        let other_share = if report.other_bytes > 0 {
+            format_share(report.other_bytes, report.total_physical_bytes)
+        } else {
+            "-".to_string()
+        };
+        rows.push(vec![
+            palette.dim("..."),
+            palette.dim(&other_label),
+            other_size,
+            other_share,
+            palette.ascii_bar(
+                report.other_bytes,
+                report.total_physical_bytes,
+                INSPECT_BAR_WIDTH,
+            ),
+            "-".to_string(),
+        ]);
+    }
+
+    out.push_str(&render_table(
+        &["TYPE", "NAME", "SIZE", "SHARE", "BAR", "FILES"],
+        &rows,
+        &[false, false, true, true, false, true],
+        palette,
+    ));
+
+    if report.truncated {
+        let _ = writeln!(out);
+        if report.other_count > 0 {
+            let noun = if report.other_count == 1 {
+                "item"
+            } else {
+                "items"
+            };
+            let _ = writeln!(
+                out,
+                "{}",
+                palette.dim(&format!(
+                    "Showing top {} of {} entries (Other {} {noun}; pass --limit up to 50 to show more).",
+                    report.children.len(),
+                    report.total_children_count,
+                    report.other_count
+                ))
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{}",
+                palette.dim(
+                    "Note: Inspection reached read-only traversal bounds (depth/entry/time limit); nested subdirectories may be partial."
+                )
+            );
+        }
+    }
+
+    out
+}
+
+/// Renders cumulative lifetime `SavingsStats` with proportional ASCII bars across all 4
+/// categories and recent daily cleanup trends.
+pub fn render_savings_stats(stats: &SavingsStats, palette: Palette) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", palette.header("AgentSweep Cumulative Savings"));
+    let total_str = format_bytes(stats.total_freed_bytes);
+    let total_styled = if stats.total_freed_bytes > 0 {
+        palette.bold_green(&total_str)
+    } else {
+        palette.bold(&total_str)
+    };
+    let _ = writeln!(out, "  Total Freed:    {total_styled}");
+    let _ = writeln!(
+        out,
+        "  Total Runs:     {}",
+        palette.bold(&stats.total_runs.to_string())
+    );
+    let _ = writeln!(
+        out,
+        "  Items Cleaned:  {}",
+        palette.bold(&stats.total_items_cleaned.to_string())
+    );
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", palette.bold("By Category:"));
+    let cat_rows: Vec<Vec<String>> = Category::all()
+        .into_iter()
+        .map(|cat| {
+            let bytes = stats.by_category.get(&cat).copied().unwrap_or(0);
+            vec![
+                category_label(cat).to_string(),
+                format_bytes(bytes),
+                format_share(bytes, stats.total_freed_bytes),
+                palette.ascii_bar(bytes, stats.total_freed_bytes, STATS_BAR_WIDTH),
+            ]
+        })
+        .collect();
+    out.push_str(&render_table(
+        &["CATEGORY", "FREED", "SHARE", "BAR"],
+        &cat_rows,
+        &[false, true, true, false],
+        palette,
+    ));
+
+    let _ = writeln!(out);
+    if stats.daily_series.is_empty() {
+        let _ = writeln!(out, "{}", palette.bold("Recent Daily Trend:"));
+        let _ = writeln!(out, "  (no cleanup runs recorded yet)");
+    } else {
+        let total_days = stats.daily_series.len();
+        let start = total_days.saturating_sub(MAX_DAILY_TREND_DAYS);
+        let recent = &stats.daily_series[start..];
+        if total_days > MAX_DAILY_TREND_DAYS {
+            let _ = writeln!(
+                out,
+                "{}",
+                palette.bold(&format!(
+                    "Recent Daily Trend (last {} of {} days):",
+                    recent.len(),
+                    total_days
+                ))
+            );
+        } else {
+            let _ = writeln!(out, "{}", palette.bold("Recent Daily Trend:"));
+        }
+
+        let max_day_bytes = recent.iter().map(|d| d.freed_bytes).max().unwrap_or(0);
+        let day_rows: Vec<Vec<String>> = recent
+            .iter()
+            .map(|point| {
+                vec![
+                    point.date.clone(),
+                    point.run_count.to_string(),
+                    format_bytes(point.freed_bytes),
+                    palette.ascii_bar(point.freed_bytes, max_day_bytes, STATS_BAR_WIDTH),
+                ]
+            })
+            .collect();
+        out.push_str(&render_table(
+            &["DATE", "RUNS", "FREED", "TREND"],
+            &day_rows,
+            &[false, true, true, false],
+            palette,
+        ));
+    }
+
+    out
+}
+
+/// Renders the configured whitelist paths and glob patterns.
+pub fn render_whitelist(paths: &[PathBuf], globs: &[String], palette: Palette) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}",
+        palette.bold(&format!("Whitelisted Paths ({}):", paths.len()))
+    );
     if paths.is_empty() {
         let _ = writeln!(out, "  (none)");
     } else {
@@ -508,7 +1042,11 @@ pub fn render_whitelist(paths: &[PathBuf], globs: &[String]) -> String {
     }
 
     let _ = writeln!(out);
-    let _ = writeln!(out, "Whitelisted Globs ({}):", globs.len());
+    let _ = writeln!(
+        out,
+        "{}",
+        palette.bold(&format!("Whitelisted Globs ({}):", globs.len()))
+    );
     if globs.is_empty() {
         let _ = writeln!(out, "  (none)");
     } else {
@@ -520,13 +1058,20 @@ pub fn render_whitelist(paths: &[PathBuf], globs: &[String]) -> String {
 }
 
 /// Renders audit journal history entries most-recent-first.
-pub fn render_history(entries: &[AuditEntry]) -> String {
+pub fn render_history(entries: &[AuditEntry], palette: Palette) -> String {
     if entries.is_empty() {
         return "No audit history recorded yet.\n".to_string();
     }
 
     let mut out = String::new();
-    let _ = writeln!(out, "AgentSweep Audit History ({} entries)", entries.len());
+    let _ = writeln!(
+        out,
+        "{}",
+        palette.header(&format!(
+            "AgentSweep Audit History ({} entries)",
+            entries.len()
+        ))
+    );
     let _ = writeln!(out);
 
     let rows: Vec<Vec<String>> = entries
@@ -536,7 +1081,7 @@ pub fn render_history(entries: &[AuditEntry]) -> String {
                 middle_truncate(&e.timestamp, 24),
                 e.run_id.clone(),
                 e.action.clone(),
-                e.status.to_ascii_uppercase(),
+                palette.history_status(&e.status),
                 format_bytes(e.freed_bytes),
                 middle_truncate(&e.path, 46),
             ]
@@ -546,12 +1091,13 @@ pub fn render_history(entries: &[AuditEntry]) -> String {
         &["TIMESTAMP", "RUN ID", "ACTION", "STATUS", "FREED", "PATH"],
         &rows,
         &[false, false, false, false, true, false],
+        palette,
     ));
 
     let with_errors: Vec<_> = entries.iter().filter(|e| e.error.is_some()).collect();
     if !with_errors.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "Errors:");
+        let _ = writeln!(out, "{}", palette.red("Errors:"));
         for entry in with_errors {
             if let Some(ref err) = entry.error {
                 let _ = writeln!(
@@ -568,9 +1114,9 @@ pub fn render_history(entries: &[AuditEntry]) -> String {
 }
 
 /// Renders the outcome of `agent-sweep undo <run-id>`.
-pub fn render_undo_report(run_id: &str, report: &UndoReport) -> String {
+pub fn render_undo_report(run_id: &str, report: &UndoReport, palette: Palette) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "AgentSweep Undo Report");
+    let _ = writeln!(out, "{}", palette.header("AgentSweep Undo Report"));
     let _ = writeln!(out, "  Run ID:   {run_id}");
     let _ = writeln!(out, "  Restored: {}", report.restored_count);
     let _ = writeln!(out, "  Failed:   {}", report.failed_count);
@@ -584,27 +1130,27 @@ pub fn render_undo_report(run_id: &str, report: &UndoReport) -> String {
 }
 
 /// Renders the `DoctorReport` diagnostics cleanly.
-pub fn render_doctor_report(report: &DoctorReport) -> String {
+pub fn render_doctor_report(report: &DoctorReport, palette: Palette) -> String {
     let mut out = String::new();
     let fda_label = match report.has_full_disk_access {
-        Some(true) => "Granted",
-        Some(false) => "Not Granted",
-        None => "N/A",
+        Some(true) => palette.green("Granted"),
+        Some(false) => palette.yellow("Not Granted"),
+        None => "N/A".to_string(),
     };
 
-    let _ = writeln!(out, "AgentSweep System Doctor");
+    let _ = writeln!(out, "{}", palette.header("AgentSweep System Doctor"));
     let _ = writeln!(out, "  Platform:          {} ({})", report.os, report.arch);
     let _ = writeln!(out, "  Full Disk Access:  {fda_label}");
 
     let _ = writeln!(out);
-    let _ = writeln!(out, "External CLI Tools:");
+    let _ = writeln!(out, "{}", palette.bold("External CLI Tools:"));
     let tool_rows: Vec<Vec<String>> = report
         .available_tools
         .iter()
         .map(|tool| {
             vec![
                 tool.name.clone(),
-                if tool.available { "OK" } else { "MISSING" }.to_string(),
+                palette.doctor_tool_status(tool.available),
                 tool.version
                     .as_deref()
                     .map(|v| middle_truncate(v, 54))
@@ -616,10 +1162,11 @@ pub fn render_doctor_report(report: &DoctorReport) -> String {
         &["TOOL", "STATUS", "VERSION"],
         &tool_rows,
         &[false, false, false],
+        palette,
     ));
 
     let _ = writeln!(out);
-    let _ = writeln!(out, "Disk Volumes:");
+    let _ = writeln!(out, "{}", palette.bold("Disk Volumes:"));
     if report.disk_volumes.is_empty() {
         let _ = writeln!(out, "  (none detected)");
     } else {
@@ -646,14 +1193,19 @@ pub fn render_doctor_report(report: &DoctorReport) -> String {
             &["VOLUME", "MOUNT", "AVAILABLE", "TOTAL", "USED"],
             &vol_rows,
             &[false, false, true, true, true],
+            palette,
         ));
     }
 
     if !report.notices.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "Notices ({}):", report.notices.len());
+        let _ = writeln!(
+            out,
+            "{}",
+            palette.bold(&format!("Notices ({}):", report.notices.len()))
+        );
         for notice in &report.notices {
-            let sev = notice.severity.to_ascii_uppercase();
+            let sev = palette.doctor_severity(&notice.severity);
             let _ = writeln!(out, "  [{sev}] {} ({})", notice.title, notice.code);
             let _ = writeln!(out, "         {}", notice.detail);
         }
@@ -662,14 +1214,20 @@ pub fn render_doctor_report(report: &DoctorReport) -> String {
     out
 }
 
-/// Renders a clean, dynamically-sized monospaced table with 2-space column gutters.
-fn render_table(headers: &[&str], rows: &[Vec<String>], right_align: &[bool]) -> String {
+/// Renders a clean, dynamically-sized monospaced table with 2-space column gutters and
+/// ANSI-escape-stripped visible column width calculation.
+fn render_table(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    right_align: &[bool],
+    palette: Palette,
+) -> String {
     let col_count = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| visible_width(h)).collect();
 
     for row in rows {
         for (idx, cell) in row.iter().enumerate().take(col_count) {
-            let len = cell.chars().count();
+            let len = visible_width(cell);
             if len > widths[idx] {
                 widths[idx] = len;
             }
@@ -677,16 +1235,20 @@ fn render_table(headers: &[&str], rows: &[Vec<String>], right_align: &[bool]) ->
     }
 
     let mut out = String::new();
-    append_table_row(&mut out, headers, &widths, right_align);
+    let styled_headers: Vec<String> = headers.iter().map(|h| palette.bold(h)).collect();
+    let header_refs: Vec<&str> = styled_headers.iter().map(String::as_str).collect();
+    append_table_row(&mut out, &header_refs, &widths, right_align);
 
+    let mut sep_line = String::new();
     for (idx, &w) in widths.iter().enumerate() {
         if idx > 0 {
-            out.push_str("  ");
+            sep_line.push_str("  ");
         }
         for _ in 0..w {
-            out.push('-');
+            sep_line.push('-');
         }
     }
+    out.push_str(&palette.dim(&sep_line));
     out.push('\n');
 
     for row in rows {
@@ -704,7 +1266,7 @@ fn append_table_row(out: &mut String, cells: &[&str], widths: &[usize], right_al
             out.push_str("  ");
         }
         let cell = cells.get(idx).copied().unwrap_or("");
-        let cell_len = cell.chars().count();
+        let cell_len = visible_width(cell);
         let pad = width.saturating_sub(cell_len);
         let align_right = right_align.get(idx).copied().unwrap_or(false);
 
@@ -727,7 +1289,10 @@ fn append_table_row(out: &mut String, cells: &[&str], widths: &[usize], right_al
 
 #[cfg(test)]
 mod tests {
-    use cleaner_core::{CategorySummary, SafetyDecision, SafetyReason, ScanItem, SizeBreakdown};
+    use cleaner_core::{
+        CategorySummary, ChildEntryInfo, DailySavingsPoint, SafetyDecision, SafetyReason, ScanItem,
+        SizeBreakdown,
+    };
 
     use super::*;
 
@@ -759,6 +1324,153 @@ mod tests {
         let truncated_u = middle_truncate(unicode, 24);
         assert_eq!(truncated_u.chars().count(), 24);
         assert!(truncated_u.ends_with("node_modules"));
+    }
+
+    #[test]
+    fn color_resolution_honors_flags_env_vars_and_tty() {
+        // Explicit flags win over env and TTY.
+        assert!(!resolve_color_enabled(
+            ColorMode::Always,
+            true,
+            None,
+            Some("1"),
+            true
+        ));
+        assert!(!resolve_color_enabled(
+            ColorMode::Never,
+            false,
+            None,
+            Some("1"),
+            true
+        ));
+        assert!(resolve_color_enabled(
+            ColorMode::Always,
+            false,
+            Some("1"),
+            None,
+            false
+        ));
+
+        // Auto mode: NO_COLOR (non-empty) disables even on TTY or with CLICOLOR_FORCE.
+        assert!(!resolve_color_enabled(
+            ColorMode::Auto,
+            false,
+            Some("1"),
+            Some("1"),
+            true
+        ));
+        // Empty NO_COLOR does NOT disable color per no-color.org spec.
+        assert!(resolve_color_enabled(
+            ColorMode::Auto,
+            false,
+            Some(""),
+            None,
+            true
+        ));
+
+        // Auto mode: CLICOLOR_FORCE (non-empty and != "0") enables even when not a TTY.
+        assert!(resolve_color_enabled(
+            ColorMode::Auto,
+            false,
+            None,
+            Some("1"),
+            false
+        ));
+        assert!(!resolve_color_enabled(
+            ColorMode::Auto,
+            false,
+            None,
+            Some("0"),
+            false
+        ));
+
+        // Auto mode fallback to TTY detection.
+        assert!(resolve_color_enabled(
+            ColorMode::Auto,
+            false,
+            None,
+            None,
+            true
+        ));
+        assert!(!resolve_color_enabled(
+            ColorMode::Auto,
+            false,
+            None,
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn visible_width_and_table_alignment_ignore_ansi_escape_sequences() {
+        let colored = Palette::colored();
+        let plain = Palette::plain();
+
+        let t1 = colored.risk_tier(RiskTier::SafeRebuildable);
+        let t2 = colored.risk_tier(RiskTier::CautionHistory);
+        let t3 = colored.risk_tier(RiskTier::HighRiskExternal);
+        assert!(t1.contains("\x1b[32m"));
+        assert!(t2.contains("\x1b[33m"));
+        assert!(t3.contains("\x1b[31m"));
+        assert_eq!(visible_width(&t1), 4);
+        assert_eq!(visible_width(&t2), 4);
+        assert_eq!(visible_width(&t3), 4);
+        assert_eq!(strip_ansi(&t1), "[T1]");
+
+        let allow = colored.safety_status(SafetyStatus::Allow);
+        let warn = colored.safety_status(SafetyStatus::Warn);
+        let block = colored.safety_status(SafetyStatus::Block);
+        assert!(allow.contains("\x1b[32m"));
+        assert!(warn.contains("\x1b[33m"));
+        assert!(block.contains("\x1b[31m"));
+        assert_eq!(visible_width(&allow), 5);
+        assert_eq!(visible_width(&warn), 4);
+        assert_eq!(visible_width(&block), 5);
+
+        let bar = colored.ascii_bar(3, 5, 10);
+        assert_eq!(visible_width(&bar), 10);
+        assert_eq!(strip_ansi(&bar), "██████░░░░");
+
+        // Table rendered with ANSI color MUST match plain table byte-for-byte after stripping ANSI.
+        let headers = &["TIER", "SAFETY", "SIZE", "BAR", "PATH"];
+        let align = &[false, false, true, false, false];
+        let rows_colored = vec![
+            vec![
+                t1,
+                allow,
+                "128 MB".to_string(),
+                colored.ascii_bar(128, 256, 10),
+                "~/a".to_string(),
+            ],
+            vec![
+                t3,
+                block,
+                "2.00 GB".to_string(),
+                colored.ascii_bar(256, 256, 10),
+                "~/b".to_string(),
+            ],
+        ];
+        let rows_plain = vec![
+            vec![
+                plain.risk_tier(RiskTier::SafeRebuildable),
+                plain.safety_status(SafetyStatus::Allow),
+                "128 MB".to_string(),
+                plain.ascii_bar(128, 256, 10),
+                "~/a".to_string(),
+            ],
+            vec![
+                plain.risk_tier(RiskTier::HighRiskExternal),
+                plain.safety_status(SafetyStatus::Block),
+                "2.00 GB".to_string(),
+                plain.ascii_bar(256, 256, 10),
+                "~/b".to_string(),
+            ],
+        ];
+        let table_colored = render_table(headers, &rows_colored, align, colored);
+        let table_plain = render_table(headers, &rows_plain, align, plain);
+        assert!(table_colored.contains("\x1b["));
+        assert!(!table_plain.contains("\x1b["));
+        assert_eq!(strip_ansi(&table_colored), table_plain);
     }
 
     #[test]
@@ -821,13 +1533,19 @@ mod tests {
             warnings: vec![],
         };
 
-        let rendered = render_scan_report(&report);
-        assert!(rendered.contains("[T1]"));
-        assert!(rendered.contains("WARN"));
-        assert!(rendered.contains("2.0 MB"));
-        assert!(rendered.contains("1.0 MB"));
-        assert!(rendered.contains("Shared Links: 1.0 MB"));
-        assert!(rendered.contains("[test_warn] example warning"));
+        let rendered_plain =
+            render_scan_report(&report, Some(PresetId::SafeQuick), Palette::plain());
+        let rendered_colored =
+            render_scan_report(&report, Some(PresetId::SafeQuick), Palette::colored());
+
+        assert!(rendered_plain.contains("Preset:       safe-quick"));
+        assert!(rendered_plain.contains("[T1]"));
+        assert!(rendered_plain.contains("WARN"));
+        assert!(rendered_plain.contains("2.0 MB"));
+        assert!(rendered_plain.contains("1.0 MB"));
+        assert!(rendered_plain.contains("Shared Links: 1.0 MB"));
+        assert!(rendered_plain.contains("[test_warn] example warning"));
+        assert_eq!(strip_ansi(&rendered_colored), rendered_plain);
     }
 
     #[test]
@@ -895,7 +1613,8 @@ mod tests {
             warning_count: 1,
         };
 
-        let preview = render_dry_run_preview(&plan);
+        let preview = render_dry_run_preview(&plan, Palette::plain());
+        let preview_colored = render_dry_run_preview(&plan, Palette::colored());
         assert!(preview.contains("Items:         2"));
         assert!(preview.contains("Reclaimable:   512 MB"));
         assert!(preview.contains("Shared Links:  64.0 MB"));
@@ -904,5 +1623,81 @@ mod tests {
         assert!(preview.contains("$ docker builder prune -f"));
         assert!(preview.contains("[BLOCK]"));
         assert!(preview.contains("[active_project]"));
+        assert_eq!(strip_ansi(&preview_colored), preview);
+    }
+
+    #[test]
+    fn inspect_and_savings_stats_render_bars_and_preserve_alignment_with_ansi() {
+        let inspect = ItemChildrenReport {
+            total_physical_bytes: 10 * 1024 * 1024,
+            total_children_count: 5,
+            truncated: true,
+            other_bytes: 2 * 1024 * 1024,
+            other_count: 3,
+            children: vec![
+                ChildEntryInfo {
+                    name: "target".to_string(),
+                    path: PathBuf::from("/tmp/ws/target"),
+                    is_dir: true,
+                    physical_bytes: 6 * 1024 * 1024,
+                    file_count: 420,
+                },
+                ChildEntryInfo {
+                    name: "bundle.js".to_string(),
+                    path: PathBuf::from("/tmp/ws/bundle.js"),
+                    is_dir: false,
+                    physical_bytes: 2 * 1024 * 1024,
+                    file_count: 1,
+                },
+            ],
+        };
+        let inspect_plain = render_inspect_report(Path::new("/tmp/ws"), &inspect, Palette::plain());
+        let inspect_colored =
+            render_inspect_report(Path::new("/tmp/ws"), &inspect, Palette::colored());
+        assert!(inspect_plain.contains("AgentSweep Path Inspector"));
+        assert!(inspect_plain.contains("target"));
+        assert!(inspect_plain.contains("420"));
+        assert!(inspect_plain.contains("Other 3 items"));
+        assert!(inspect_plain.contains('█'));
+        assert!(inspect_plain.contains('░'));
+        assert_eq!(strip_ansi(&inspect_colored), inspect_plain);
+
+        let mut stats = SavingsStats::empty_with_categories();
+        stats.total_freed_bytes = 10 * 1024 * 1024;
+        stats.total_runs = 3;
+        stats.total_items_cleaned = 7;
+        stats
+            .by_category
+            .insert(Category::ProjectBuilds, 7 * 1024 * 1024);
+        stats
+            .by_category
+            .insert(Category::AgentData, 3 * 1024 * 1024);
+        stats.daily_series = vec![
+            DailySavingsPoint {
+                date: "2026-05-01".to_string(),
+                freed_bytes: 4 * 1024 * 1024,
+                run_count: 1,
+            },
+            DailySavingsPoint {
+                date: "2026-05-02".to_string(),
+                freed_bytes: 6 * 1024 * 1024,
+                run_count: 2,
+            },
+        ];
+
+        let stats_plain = render_savings_stats(&stats, Palette::plain());
+        let stats_colored = render_savings_stats(&stats, Palette::colored());
+        assert!(stats_plain.contains("AgentSweep Cumulative Savings"));
+        assert!(stats_plain.contains("Total Freed:    10.0 MB"));
+        assert!(stats_plain.contains("Total Runs:     3"));
+        assert!(stats_plain.contains("Items Cleaned:  7"));
+        assert!(stats_plain.contains("Project Builds"));
+        assert!(stats_plain.contains("Agent Data"));
+        assert!(stats_plain.contains("Tool Caches"));
+        assert!(stats_plain.contains("Models & Docker"));
+        assert!(stats_plain.contains("2026-05-01"));
+        assert!(stats_plain.contains("2026-05-02"));
+        assert!(stats_plain.contains('█'));
+        assert_eq!(strip_ansi(&stats_colored), stats_plain);
     }
 }

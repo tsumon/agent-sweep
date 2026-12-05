@@ -562,6 +562,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -581,7 +590,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cleaner-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cleaner-core",
  "cleaner-rules",
@@ -604,10 +613,11 @@ dependencies = [
 
 [[package]]
 name = "cleaner-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "clap_complete",
  "cleaner-core",
  "cleaner-rules",
  "cleaner-safety",
@@ -623,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "cleaner-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "dashmap",
  "directories",
@@ -648,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "cleaner-rules"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cleaner-core",
  "dunce",
@@ -664,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "cleaner-safety"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cleaner-core",
  "directories",

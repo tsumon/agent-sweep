@@ -1,0 +1,262 @@
+/* AgentSweep Motion System & Keyframes (with full prefers-reduced-motion guard) */
+
+/* =========================================================
+   CORE KEYFRAMES
+   ========================================================= */
+
+/* Staggered card & panel reveal */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Smooth fade-in for overlays & tooltips */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* SVG Donut / Progress Ring stroke draw */
+@keyframes ringDraw {
+  from {
+    stroke-dashoffset: var(--ring-circumference, 340);
+    opacity: 0.35;
+  }
+  to {
+    stroke-dashoffset: var(--ring-target-offset, 0);
+    opacity: 1;
+  }
+}
+
+/* Scanning Radar 360-degree sweep */
+@keyframes radarSweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Sonar ping pulse for active radar */
+@keyframes radarPing {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.72;
+  }
+  70% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+/* Subtle breathing glow for live indicators & status dots */
+@keyframes softPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.58;
+    transform: scale(0.92);
+  }
+}
+
+/* Celebratory SVG checkmark draw on cleanup completion */
+@keyframes checkDraw {
+  0% {
+    stroke-dashoffset: 64;
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+/* Celebratory halo ring expansion */
+@keyframes celebratePop {
+  0% {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Centered floating glass selection dock spring */
+@keyframes dockSpringIn {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 16px) scale(0.96);
+  }
+  70% {
+    opacity: 1;
+    transform: translate(-50%, -2px) scale(1.005);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+/* Slide-over drawer spring entrance */
+@keyframes drawerSlideIn {
+  0% {
+    opacity: 0.55;
+    transform: translateX(36px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+/* Command Palette spring entrance */
+@keyframes paletteIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Toast entrance */
+@keyframes toastSlideIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Progress strip indeterminate runner */
+@keyframes progressSlide {
+  0% {
+    left: -40%;
+  }
+  100% {
+    left: 105%;
+  }
+}
+
+/* Generic spin for progress spinners */
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Subtle shimmer for skeleton loaders */
+@keyframes shimmerSweep {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+/* =========================================================
+   UTILITY ANIMATION CLASSES
+   ========================================================= */
+.anim-enter {
+  animation: fadeSlideUp var(--dur-slow) var(--ease-out) both;
+  animation-delay: calc(var(--stagger, 0) * 42ms);
+}
+
+.stagger-1 { --stagger: 1; }
+.stagger-2 { --stagger: 2; }
+.stagger-3 { --stagger: 3; }
+.stagger-4 { --stagger: 4; }
+.stagger-5 { --stagger: 5; }
+.stagger-6 { --stagger: 6; }
+
+.anim-ring-draw {
+  animation: ringDraw var(--dur-ring) var(--ease-out) both;
+}
+
+.anim-radar-sweep {
+  transform-origin: center;
+  animation: radarSweep 1.9s linear infinite;
+}
+
+.anim-radar-ping {
+  transform-origin: center;
+  animation: radarPing 1.9s var(--ease-out) infinite;
+}
+
+.anim-soft-pulse {
+  animation: softPulse 2.2s var(--ease-in-out) infinite;
+}
+
+.anim-check-draw {
+  stroke-dasharray: 64;
+  stroke-dashoffset: 64;
+  animation: checkDraw 520ms var(--ease-out) 140ms forwards;
+}
+
+.anim-celebrate-pop {
+  animation: celebratePop 460ms var(--ease-spring) both;
+}
+
+.anim-palette-in {
+  animation: paletteIn var(--dur-med) var(--ease-spring) both;
+}
+
+/* =========================================================
+   ACCESSIBILITY: PREFERS-REDUCED-MOTION
+   ========================================================= */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .anim-radar-sweep,
+  .anim-radar-ping,
+  .anim-soft-pulse,
+  .progress-indeterminate,
+  .spinner {
+    animation: none !important;
+  }
+
+  .anim-check-draw {
+    stroke-dashoffset: 0 !important;
+    opacity: 1 !important;
+  }
+}

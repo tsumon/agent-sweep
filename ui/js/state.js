@@ -23,7 +23,15 @@ const initialState = {
     scannedEntries: 0,
     foundItems: 0,
     currentPath: '',
-    skippedPermissions: 0
+    skippedPermissions: 0,
+    foundReclaimableBytes: 0,
+    foundPhysicalBytes: 0,
+    byCategory: {
+      agentData: { count: 0, bytes: 0 },
+      projectBuilds: { count: 0, bytes: 0 },
+      toolCaches: { count: 0, bytes: 0 },
+      modelsDocker: { count: 0, bytes: 0 }
+    }
   },
   scanReport: null,
   selectedIds: new Set(),
@@ -38,7 +46,20 @@ const initialState = {
   },
   treemap: {
     drillCategory: null,
-    metric: 'reclaimable' // 'reclaimable' | 'physical'
+    metric: 'reclaimable', // 'reclaimable' | 'physical'
+    vizMode: 'treemap' // 'treemap' | 'sunburst'
+  },
+  list: {
+    groupBy: 'flat', // 'flat' | 'category' | 'project'
+    collapsedGroups: new Set(),
+    focusedItemId: null
+  },
+  inspector: {
+    open: false,
+    itemId: null,
+    loading: false,
+    children: null,
+    error: null
   },
   drawer: {
     open: false,
@@ -62,6 +83,9 @@ const initialState = {
   },
   doctor: null,
   history: [],
+  savingsStats: null,
+  presets: [],
+  expandedAdvisory: null,
   resolvedTheme: 'dark',
   resolvedLang: 'en',
   dismissedBanners: new Set()
@@ -170,6 +194,23 @@ export function selectSafeT1Items(categoryFilter = null) {
 
 export function clearSelection() {
   setState({ selectedIds: new Set() }, 'selection');
+}
+
+export function setSelectedIds(itemIds) {
+  const report = state.scanReport;
+  if (!report || !Array.isArray(report.items)) {
+    setState({ selectedIds: new Set() }, 'selection');
+    return 0;
+  }
+  const wanted = new Set(itemIds || []);
+  const next = new Set();
+  for (const item of report.items) {
+    if (wanted.has(item.id) && !isItemBlocked(item)) {
+      next.add(item.id);
+    }
+  }
+  setState({ selectedIds: next }, 'selection');
+  return next.size;
 }
 
 export function setFilters(partial) {
