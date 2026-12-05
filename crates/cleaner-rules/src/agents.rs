@@ -1900,15 +1900,23 @@ mod tests {
             .join("Cursor");
         let ws_root = cursor_dir.join("User").join("workspaceStorage");
 
+        let path_to_file_uri = |p: &Path| {
+            let normalized = p.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+            if normalized.starts_with('/') {
+                format!("file://{normalized}")
+            } else {
+                format!("file:///{normalized}")
+            }
+        };
+
         // Existing active project
         let existing_proj = tmp.path().join("my existing project");
         fs::create_dir_all(&existing_proj).unwrap();
         let active_ws = ws_root.join("hash-active");
         fs::create_dir_all(&active_ws).unwrap();
-        let encoded_existing = existing_proj.to_string_lossy().replace(' ', "%20");
         fs::write(
             active_ws.join("workspace.json"),
-            format!(r#"{{"folder": "file://{encoded_existing}"}}"#),
+            serde_json::json!({ "folder": path_to_file_uri(&existing_proj) }).to_string(),
         )
         .unwrap();
 
@@ -1918,7 +1926,7 @@ mod tests {
         let missing_proj = tmp.path().join("deleted-project-xyz");
         fs::write(
             orphaned_ws.join("workspace.json"),
-            format!(r#"{{"folder": "file://{}"}}"#, missing_proj.display()),
+            serde_json::json!({ "folder": path_to_file_uri(&missing_proj) }).to_string(),
         )
         .unwrap();
 
