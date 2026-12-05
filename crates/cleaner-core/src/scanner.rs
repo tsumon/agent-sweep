@@ -64,12 +64,31 @@ pub trait PathProvider: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealPathProvider;
 
+impl RealPathProvider {
+    /// Optional test-only home override checked before `directories::BaseDirs::new()` so
+    /// Windows CLI integration tests remain isolated from `SHGetKnownFolderPath`.
+    fn test_home_override(&self) -> Option<PathBuf> {
+        let raw = std::env::var("AGENTSWEEP_TEST_HOME").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(trimmed))
+    }
+}
+
 impl PathProvider for RealPathProvider {
     fn home_dir(&self) -> Option<PathBuf> {
+        if let Some(home) = self.test_home_override() {
+            return Some(home);
+        }
         BaseDirs::new().map(|d| d.home_dir().to_path_buf())
     }
 
     fn config_dir(&self) -> Option<PathBuf> {
+        if self.test_home_override().is_some() {
+            return self.xdg_dir("XDG_CONFIG_HOME", ".config");
+        }
         #[cfg(target_os = "linux")]
         {
             self.xdg_dir("XDG_CONFIG_HOME", ".config")
@@ -81,6 +100,9 @@ impl PathProvider for RealPathProvider {
     }
 
     fn data_dir(&self) -> Option<PathBuf> {
+        if self.test_home_override().is_some() {
+            return self.xdg_dir("XDG_DATA_HOME", ".local/share");
+        }
         #[cfg(target_os = "linux")]
         {
             self.xdg_dir("XDG_DATA_HOME", ".local/share")
@@ -92,6 +114,9 @@ impl PathProvider for RealPathProvider {
     }
 
     fn data_local_dir(&self) -> Option<PathBuf> {
+        if self.test_home_override().is_some() {
+            return self.xdg_dir("XDG_DATA_HOME", ".local/share");
+        }
         #[cfg(target_os = "linux")]
         {
             self.xdg_dir("XDG_DATA_HOME", ".local/share")
@@ -103,6 +128,9 @@ impl PathProvider for RealPathProvider {
     }
 
     fn cache_dir(&self) -> Option<PathBuf> {
+        if self.test_home_override().is_some() {
+            return self.xdg_dir("XDG_CACHE_HOME", ".cache");
+        }
         #[cfg(target_os = "linux")]
         {
             self.xdg_dir("XDG_CACHE_HOME", ".cache")
@@ -114,6 +142,9 @@ impl PathProvider for RealPathProvider {
     }
 
     fn state_dir(&self) -> Option<PathBuf> {
+        if self.test_home_override().is_some() {
+            return self.xdg_dir("XDG_STATE_HOME", ".local/state");
+        }
         #[cfg(target_os = "linux")]
         {
             self.xdg_dir("XDG_STATE_HOME", ".local/state")
@@ -141,11 +172,17 @@ impl PathProvider for RealPathProvider {
     }
 
     fn app_config_dir(&self) -> Option<PathBuf> {
+        if self.test_home_override().is_some() {
+            return self.config_dir().map(|d| d.join(APP_NAME));
+        }
         ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME)
             .map(|d| d.config_dir().to_path_buf())
     }
 
     fn app_data_dir(&self) -> Option<PathBuf> {
+        if self.test_home_override().is_some() {
+            return self.data_local_dir().map(|d| d.join(APP_NAME));
+        }
         ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME)
             .map(|d| d.data_dir().to_path_buf())
     }
@@ -777,6 +814,10 @@ impl ScanCoordinator {
 
                     let safety = evaluator.evaluate(&candidate, &size, last_modified_ms);
                     let selected_by_default = compute_default_selection(&candidate, &safety);
+                    let mut item_size = size;
+                    if !is_reclaimable_item(&candidate.strategy, safety.status) {
+                        item_size.reclaimable_now_bytes = 0;
+                    }
 
                     let item = ScanItem {
                         id: Uuid::new_v4().to_string(),
@@ -788,7 +829,8 @@ impl ScanCoordinator {
                         display_path: display_path.clone(),
                         project_root: candidate.project_root,
                         tags: candidate.tags,
-                        size,
+                        active_process_names: candidate.active_process_names,
+                        size: item_size,
                         last_modified_ms,
                         strategy: candidate.strategy,
                         safety,
@@ -853,26 +895,21 @@ impl ScanCoordinator {
         });
 
         // Reconcile global totals across all items (honest cross-item hardlink deduplication).
-        let totals = reconcile_item_sizes(
-            measured_items
-                .iter()
-                .map(|m| (&m.item.size, m.multi_link_inodes.as_slice())),
-        );
+        // Physical/logical footprints include all discovered items, while `reclaimable_now_bytes`
+        // and `shared_hardlink_bytes` reconcile strictly across non-blocked, actionable items.
+        let totals = reconcile_report_subset(measured_items.iter());
 
         // Reconcile per-category summaries in canonical 4-category order.
         let categories: Vec<CategorySummary> = Category::all()
             .into_iter()
             .map(|cat| {
                 let mut count = 0usize;
-                let cat_reconciled = reconcile_item_sizes(
-                    measured_items
-                        .iter()
-                        .filter(|m| m.item.category == cat)
-                        .map(|m| {
-                            count += 1;
-                            (&m.item.size, m.multi_link_inodes.as_slice())
-                        }),
-                );
+                let cat_items: Vec<&MeasuredScanItem> = measured_items
+                    .iter()
+                    .filter(|m| m.item.category == cat)
+                    .inspect(|_| count += 1)
+                    .collect();
+                let cat_reconciled = reconcile_report_subset(cat_items.into_iter());
                 CategorySummary {
                     category: cat,
                     item_count: count,
@@ -913,6 +950,37 @@ impl ScanCoordinator {
         });
 
         Ok(report)
+    }
+}
+
+fn is_reclaimable_item(strategy: &CleanStrategy, status: SafetyStatus) -> bool {
+    status != SafetyStatus::Block
+        && !matches!(
+            strategy,
+            CleanStrategy::AdvisoryOnly { .. } | CleanStrategy::VacuumOffline { .. }
+        )
+}
+
+fn reconcile_report_subset<'a>(
+    items: impl Iterator<Item = &'a MeasuredScanItem> + Clone,
+) -> SizeBreakdown {
+    let all = reconcile_item_sizes(
+        items
+            .clone()
+            .map(|m| (&m.item.size, m.multi_link_inodes.as_slice())),
+    );
+    let reclaimable = reconcile_item_sizes(
+        items
+            .filter(|m| is_reclaimable_item(&m.item.strategy, m.item.safety.status))
+            .map(|m| (&m.item.size, m.multi_link_inodes.as_slice())),
+    );
+    SizeBreakdown {
+        physical_bytes: all.physical_bytes,
+        logical_bytes: all.logical_bytes,
+        reclaimable_now_bytes: reclaimable.reclaimable_now_bytes,
+        shared_hardlink_bytes: reclaimable.shared_hardlink_bytes,
+        cow_estimated: all.cow_estimated,
+        file_count: all.file_count,
     }
 }
 

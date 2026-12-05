@@ -800,6 +800,7 @@ mod tests {
                 display_path: "~/Projects/demo/node_modules".to_string(),
                 project_root: Some(PathBuf::from("/tmp/demo")),
                 tags: vec!["js".to_string()],
+                active_process_names: Vec::new(),
                 size: SizeBreakdown {
                     physical_bytes: 3 * 1024 * 1024,
                     logical_bytes: 3 * 1024 * 1024,
@@ -848,6 +849,8 @@ mod tests {
                     name: "Docker BuildKit Cache".to_string(),
                     category: Category::ModelsDocker,
                     risk_tier: RiskTier::SafeRebuildable,
+                    project_root: None,
+                    active_process_names: Vec::new(),
                     mode: DeleteMode::Trash,
                     strategy: CleanStrategy::DelegateCli {
                         program: "docker".to_string(),
@@ -873,6 +876,8 @@ mod tests {
                     name: "blocked/node_modules".to_string(),
                     category: Category::ProjectBuilds,
                     risk_tier: RiskTier::SafeRebuildable,
+                    project_root: None,
+                    active_process_names: Vec::new(),
                     mode: DeleteMode::Trash,
                     strategy: CleanStrategy::Trash,
                     size: SizeBreakdown::default(),

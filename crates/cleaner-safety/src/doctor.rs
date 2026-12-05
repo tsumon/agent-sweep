@@ -162,7 +162,7 @@ fn collect_disk_volumes() -> Vec<DiskVolumeInfo> {
     volumes
 }
 
-fn detect_vm_disk_images(paths: &dyn PathProvider) -> Vec<(&'static str, PathBuf, &'static str)> {
+fn detect_vm_disk_images(paths: &dyn PathProvider) -> Vec<(String, PathBuf, &'static str)> {
     let mut found = Vec::new();
 
     if let Some(home) = paths.home_dir() {
@@ -177,19 +177,47 @@ fn detect_vm_disk_images(paths: &dyn PathProvider) -> Vec<(&'static str, PathBuf
             .join("Docker.raw");
         if path_exists_no_follow(&docker_raw) {
             found.push((
-                "Docker Desktop (Docker.raw)",
+                "Docker Desktop (Docker.raw)".to_string(),
                 docker_raw,
                 "run `docker system prune` and compact via Docker Desktop Settings > Resources > Virtual disk limit.",
             ));
         }
 
-        let orbstack = home.join("OrbStack").join("data").join("data.img");
+        let orbstack = home
+            .join("Library")
+            .join("Group Containers")
+            .join("group.dev.orbstack")
+            .join("data")
+            .join("data.img");
         if path_exists_no_follow(&orbstack) {
             found.push((
-                "OrbStack (data.img)",
+                "OrbStack (data.img)".to_string(),
                 orbstack,
                 "run `docker system prune` inside OrbStack; OrbStack reclaims sparse blocks automatically when idle.",
             ));
+        }
+
+        // macOS Colima: ~/.colima/_lima/colima/diffdisk or ~/.colima/_lima/colima-<profile>/diffdisk
+        let colima_lima = home.join(".colima").join("_lima");
+        if let Ok(entries) = fs::read_dir(&colima_lima) {
+            let mut colima_disks: Vec<(String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let dir_name = entry.file_name().to_string_lossy().into_owned();
+                if dir_name == "colima" || dir_name.starts_with("colima-") {
+                    let diffdisk = entry.path().join("diffdisk");
+                    if path_exists_no_follow(&diffdisk) {
+                        colima_disks.push((dir_name, diffdisk));
+                    }
+                }
+            }
+            colima_disks.sort_by(|a, b| a.0.cmp(&b.0));
+            for (instance_name, diffdisk) in colima_disks {
+                found.push((
+                    format!("Colima ({instance_name}/diffdisk)"),
+                    diffdisk,
+                    "run `docker system prune` inside Colima and compact via `colima stop && colima start`.",
+                ));
+            }
         }
     }
 
@@ -201,7 +229,7 @@ fn detect_vm_disk_images(paths: &dyn PathProvider) -> Vec<(&'static str, PathBuf
             .join("docker_data.vhdx");
         if path_exists_no_follow(&wsl_docker) {
             found.push((
-                "WSL2 Docker VHDX",
+                "WSL2 Docker VHDX".to_string(),
                 wsl_docker,
                 "run `wsl --shutdown` followed by `Optimize-VHD -Mode Full` (or `diskpart` -> `compact vdisk`).",
             ));
@@ -214,7 +242,7 @@ fn detect_vm_disk_images(paths: &dyn PathProvider) -> Vec<(&'static str, PathBuf
             .join("ext4.vhdx");
         if path_exists_no_follow(&wsl_legacy) {
             found.push((
-                "WSL2 ext4.vhdx",
+                "WSL2 ext4.vhdx".to_string(),
                 wsl_legacy,
                 "run `wsl --shutdown` followed by `Optimize-VHD -Mode Full` (or `diskpart` -> `compact vdisk`).",
             ));

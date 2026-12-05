@@ -494,26 +494,25 @@ fn check_windows_forbidden(trimmed: &str, original: &Path) -> Option<SafetyReaso
 }
 
 fn path_is_same_or_descendant(candidate: &Path, protected: &Path) -> bool {
-    if candidate == protected || candidate.starts_with(protected) {
-        return true;
-    }
-    // Case-insensitive comparison on macOS/Windows where `~/Desktop` == `~/desktop`.
     #[cfg(any(target_os = "macos", windows))]
     {
+        if candidate == protected || candidate.starts_with(protected) {
+            return true;
+        }
+        // Case-insensitive comparison on macOS/Windows where `~/Desktop` == `~/desktop`.
         let c = candidate.to_string_lossy().to_ascii_lowercase();
         let p = protected.to_string_lossy().to_ascii_lowercase();
         let p_trimmed = p.trim_end_matches(['/', '\\']);
         let c_trimmed = c.trim_end_matches(['/', '\\']);
-        if c_trimmed == p_trimmed {
-            return true;
-        }
-        if let Some(rest) = c_trimmed.strip_prefix(p_trimmed)
-            && (rest.starts_with('/') || rest.starts_with('\\'))
-        {
-            return true;
-        }
+        c_trimmed == p_trimmed
+            || c_trimmed
+                .strip_prefix(p_trimmed)
+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
     }
-    false
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        candidate == protected || candidate.starts_with(protected)
+    }
 }
 
 /// Non-prompting macOS Full Disk Access (FDA) probe.

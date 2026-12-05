@@ -146,6 +146,7 @@ fn serde_camelcase_contract_matches_ui_ipc() {
         display_path: "~/.npm/_npx".into(),
         project_root: None,
         tags: vec!["mcp".into()],
+        active_process_names: vec!["node".into()],
         size,
         last_modified_ms: 1_700_000_000_000,
         strategy: CleanStrategy::Trash,
@@ -156,6 +157,7 @@ fn serde_camelcase_contract_matches_ui_ipc() {
     assert_eq!(item_val["ruleId"], "cache.npm.npx");
     assert_eq!(item_val["riskTier"], "safeRebuildable");
     assert_eq!(item_val["displayPath"], "~/.npm/_npx");
+    assert_eq!(item_val["activeProcessNames"], serde_json::json!(["node"]));
     assert_eq!(item_val["lastModifiedMs"], 1_700_000_000_000i64);
     assert_eq!(item_val["selectedByDefault"], false);
 
@@ -173,6 +175,8 @@ fn serde_camelcase_contract_matches_ui_ipc() {
             name: "npm _npx cache".into(),
             category: Category::ToolCaches,
             risk_tier: RiskTier::SafeRebuildable,
+            project_root: Some(PathBuf::from("/tmp/proj")),
+            active_process_names: vec!["node".into()],
             mode: DeleteMode::Trash,
             strategy: CleanStrategy::Trash,
             size,
@@ -785,4 +789,171 @@ fn scan_coordinator_streams_events_reconciles_hardlinks_and_honors_cancel() {
     ));
     let _ = NoopSink;
     let _ = cancel.load(Ordering::Relaxed);
+}
+
+#[test]
+fn blocked_and_advisory_items_report_zero_reclaimable_while_keeping_physical_honest() {
+    struct BlockByRuleEvaluator;
+    impl cleaner_core::SafetyEvaluator for BlockByRuleEvaluator {
+        fn evaluate(
+            &self,
+            candidate: &RuleCandidate,
+            _size: &SizeBreakdown,
+            _last_modified_ms: i64,
+        ) -> SafetyDecision {
+            if candidate.rule_id == "blocked.cache" {
+                SafetyDecision::block(vec![SafetyReason::new("active_project", "active")])
+            } else {
+                SafetyDecision::allow()
+            }
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let provider = StaticPathProvider::from_root(dir.path());
+    let allowed_dir = provider.cache.join("allowed");
+    let blocked_dir = provider.cache.join("blocked");
+    let advisory_dir = provider.home.join(".colima").join("default");
+    let vacuum_file = provider.home.join("state.vscdb");
+    fs::create_dir_all(&allowed_dir).unwrap();
+    fs::create_dir_all(&blocked_dir).unwrap();
+    fs::create_dir_all(&advisory_dir).unwrap();
+
+    let allowed_file = allowed_dir.join("ok.bin");
+    let blocked_file = blocked_dir.join("busy.bin");
+    let advisory_file = advisory_dir.join("vm.img");
+    fs::write(&allowed_file, vec![0x11u8; 16 * 1024]).unwrap();
+    fs::write(&blocked_file, vec![0x22u8; 32 * 1024]).unwrap();
+    fs::write(&advisory_file, vec![0x33u8; 24 * 1024]).unwrap();
+    fs::write(&vacuum_file, vec![0x44u8; 8 * 1024]).unwrap();
+
+    let allowed_phys = cleaner_core::physical_file_size(
+        &allowed_file,
+        &fs::symlink_metadata(&allowed_file).unwrap(),
+    );
+    let blocked_phys = cleaner_core::physical_file_size(
+        &blocked_file,
+        &fs::symlink_metadata(&blocked_file).unwrap(),
+    );
+    let advisory_phys = cleaner_core::physical_file_size(
+        &advisory_file,
+        &fs::symlink_metadata(&advisory_file).unwrap(),
+    );
+    let vacuum_phys = cleaner_core::physical_file_size(
+        &vacuum_file,
+        &fs::symlink_metadata(&vacuum_file).unwrap(),
+    );
+
+    let candidates = vec![
+        RuleCandidate::new(
+            "allowed.cache",
+            "Allowed Cache",
+            Category::ToolCaches,
+            RiskTier::SafeRebuildable,
+            &allowed_dir,
+            CleanStrategy::Trash,
+        )
+        .with_active_processes(["uv"]),
+        RuleCandidate::new(
+            "blocked.cache",
+            "Blocked Cache",
+            Category::ToolCaches,
+            RiskTier::SafeRebuildable,
+            &blocked_dir,
+            CleanStrategy::Trash,
+        ),
+        RuleCandidate::new(
+            "docker.vm.colima_macos",
+            "Colima Advisory",
+            Category::ModelsDocker,
+            RiskTier::HighRiskExternal,
+            &advisory_dir,
+            CleanStrategy::AdvisoryOnly {
+                guidance_key: "colima_macos".to_string(),
+            },
+        ),
+        RuleCandidate::new(
+            "agent.cursor.vscdb",
+            "SQLite Vacuum",
+            Category::AgentData,
+            RiskTier::HighRiskExternal,
+            &vacuum_file,
+            CleanStrategy::VacuumOffline {
+                guidance_key: "cursor_vscdb".to_string(),
+            },
+        ),
+    ];
+
+    let cfg = AppConfig::default_for_provider(&provider);
+    let report = ScanCoordinator::run(
+        candidates,
+        &ScanOptions::default(),
+        &cfg,
+        &provider,
+        &BlockByRuleEvaluator,
+        &NoopSink,
+        &Arc::new(AtomicBool::new(false)),
+        &FixedClock::from_ms(1_760_000_000_000),
+        &MountGuard::empty(),
+    )
+    .unwrap();
+
+    let allowed_item = report
+        .items
+        .iter()
+        .find(|i| i.rule_id == "allowed.cache")
+        .unwrap();
+    assert_eq!(allowed_item.size.reclaimable_now_bytes, allowed_phys);
+    assert_eq!(allowed_item.active_process_names, vec!["uv".to_string()]);
+
+    for non_reclaimable_rule in [
+        "blocked.cache",
+        "docker.vm.colima_macos",
+        "agent.cursor.vscdb",
+    ] {
+        let item = report
+            .items
+            .iter()
+            .find(|i| i.rule_id == non_reclaimable_rule)
+            .unwrap();
+        assert_eq!(
+            item.size.reclaimable_now_bytes, 0,
+            "{non_reclaimable_rule} must report 0 reclaimable_now_bytes"
+        );
+        assert!(
+            item.size.physical_bytes > 0 && item.size.logical_bytes > 0,
+            "{non_reclaimable_rule} must preserve honest physical/logical bytes"
+        );
+    }
+
+    // Global totals: physical sums all 4 items, reclaimable includes ONLY `allowed.cache`.
+    assert_eq!(
+        report.totals.physical_bytes,
+        allowed_phys + blocked_phys + advisory_phys + vacuum_phys
+    );
+    assert_eq!(report.totals.reclaimable_now_bytes, allowed_phys);
+
+    let tool_cat = report
+        .categories
+        .iter()
+        .find(|c| c.category == Category::ToolCaches)
+        .unwrap();
+    assert_eq!(tool_cat.physical_bytes, allowed_phys + blocked_phys);
+    assert_eq!(tool_cat.reclaimable_now_bytes, allowed_phys);
+
+    let docker_cat = report
+        .categories
+        .iter()
+        .find(|c| c.category == Category::ModelsDocker)
+        .unwrap();
+    assert_eq!(docker_cat.physical_bytes, advisory_phys);
+    assert_eq!(docker_cat.reclaimable_now_bytes, 0);
+
+    let agent_cat = report
+        .categories
+        .iter()
+        .find(|c| c.category == Category::AgentData)
+        .unwrap();
+    assert_eq!(agent_cat.physical_bytes, vacuum_phys);
+    assert_eq!(agent_cat.reclaimable_now_bytes, 0);
 }

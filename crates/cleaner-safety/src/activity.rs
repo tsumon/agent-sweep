@@ -122,6 +122,10 @@ const PROJECT_LOCK_PROCESS_NAMES: &[&str] = &[
     "aider",
 ];
 
+/// Interactive shell process names whose CWD inside `canonical_target` hard-blocks cleanup
+/// (preventing deletion of a worktree or build directory out from under an open terminal).
+const SHELL_CWD_PROCESS_NAMES: &[&str] = &["zsh", "bash", "fish", "pwsh"];
+
 /// Snapshot of a single running OS process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningProcess {
@@ -544,7 +548,13 @@ pub fn check_stage6_locks(
         reasons.push(reason);
     }
 
-    // 5. Windows Restart Manager pre-flight check (no-op on Unix).
+    // 5. Non-mutating Unix POSIX advisory lock probe (`fcntl(F_GETLK)`) for single-file,
+    //    SQLite, and lockfile targets (no-op on Windows).
+    if let Some(reason) = check_unix_advisory_locks(canonical_target) {
+        reasons.push(reason);
+    }
+
+    // 6. Windows Restart Manager pre-flight check (no-op on Unix).
     #[cfg(windows)]
     {
         let probe_files = collect_windows_rm_probe_files(canonical_target);
@@ -588,9 +598,7 @@ pub fn process_matches_expected(proc_info: &RunningProcess, expected: &str) -> b
         && let Some(base) = Path::new(argv0).file_name().and_then(|s| s.to_str())
     {
         let norm_argv0 = normalize_proc_name(base);
-        if name_matches_token(&norm_argv0, &norm_expected) {
-            return true;
-        }
+        return name_matches_token(&norm_argv0, &norm_expected);
     }
 
     false
@@ -608,10 +616,7 @@ fn name_matches_token(norm_proc: &str, norm_expected: &str) -> bool {
     }
     // Longer unambiguous agent identifiers allow substring match (e.g. `com.docker.backend`,
     // `language_server_macos_arm`, `antigravity`).
-    if norm_expected.len() >= 6 && norm_proc.contains(norm_expected) {
-        return true;
-    }
-    false
+    norm_expected.len() >= 6 && norm_proc.contains(norm_expected)
 }
 
 fn check_matching_active_processes(
@@ -637,6 +642,22 @@ fn check_matching_active_processes(
     None
 }
 
+fn is_shell_cwd_process(proc_info: &RunningProcess) -> bool {
+    let norm_name = normalize_proc_name(&proc_info.name);
+    let trimmed_name = norm_name.strip_prefix('-').unwrap_or(&norm_name);
+    if SHELL_CWD_PROCESS_NAMES.contains(&trimmed_name) {
+        return true;
+    }
+    if let Some(argv0) = proc_info.cmdline.first()
+        && let Some(base) = Path::new(argv0).file_name().and_then(|s| s.to_str())
+    {
+        let norm_argv0 = normalize_proc_name(base);
+        let trimmed_argv0 = norm_argv0.strip_prefix('-').unwrap_or(&norm_argv0);
+        return SHELL_CWD_PROCESS_NAMES.contains(&trimmed_argv0);
+    }
+    false
+}
+
 fn is_project_lock_process(proc_info: &RunningProcess, extra_names: &[String]) -> bool {
     PROJECT_LOCK_PROCESS_NAMES
         .iter()
@@ -653,6 +674,27 @@ fn check_process_cwd_and_cmdline_locks(
     processes: &[RunningProcess],
 ) -> Option<SafetyReason> {
     for proc_info in processes {
+        // Interactive shells (`zsh`/`bash`/`fish`/`pwsh`) block strictly when their CWD is
+        // inside `canonical_target` itself (e.g. an open terminal inside a git worktree),
+        // without blocking sibling artifacts of an owning project root.
+        if is_shell_cwd_process(proc_info)
+            && let Some(ref raw_cwd) = proc_info.cwd
+        {
+            let proc_cwd = best_effort_canonicalize(raw_cwd);
+            if proc_cwd.starts_with(canonical_target) {
+                return Some(
+                    SafetyReason::new(
+                        "process_cwd_lock",
+                        format!(
+                            "Shell {} (PID {}) has active working directory inside target",
+                            proc_info.name, proc_info.pid
+                        ),
+                    )
+                    .with_detail(proc_cwd.display().to_string()),
+                );
+            }
+        }
+
         if !is_project_lock_process(proc_info, extra_process_names) {
             continue;
         }
@@ -937,6 +979,81 @@ fn check_live_pid_file(
         );
     }
     None
+}
+
+/// Probes POSIX advisory locks (`fcntl(F_GETLK)`) on single-file targets or shallow
+/// SQLite/lockfile entries inside a directory target. No-op on non-Unix platforms.
+fn check_unix_advisory_locks(target: &Path) -> Option<SafetyReason> {
+    #[cfg(unix)]
+    {
+        let Ok(meta) = fs::symlink_metadata(target) else {
+            return None;
+        };
+        if is_symlink_or_reparse_point(&meta) || is_cloud_placeholder(target, &meta) {
+            return None;
+        }
+        if meta.is_file() {
+            if let Some(pid) = probe_unix_advisory_lock(target) {
+                return Some(
+                    SafetyReason::new(
+                        "locked_file",
+                        format!("File holds an active POSIX advisory lock (PID {pid})"),
+                    )
+                    .with_detail(target.display().to_string()),
+                );
+            }
+            return None;
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+
+        let mut visited = 0usize;
+        let walker = WalkDir::new(target)
+            .max_depth(3)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !e.file_type().is_symlink());
+
+        for entry_res in walker {
+            visited += 1;
+            if visited > MAX_LOCK_SCAN_ENTRIES {
+                break;
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if entry.depth() == 0 || !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let is_probe_candidate = LOCKFILE_EXACT_NAMES.contains(&name)
+                || lower.ends_with(".db")
+                || lower.ends_with(".sqlite")
+                || lower.ends_with(".sqlite3")
+                || lower.ends_with(".vscdb")
+                || lower.ends_with(".lock")
+                || lower.ends_with(".lck");
+            if is_probe_candidate && let Some(pid) = probe_unix_advisory_lock(entry.path()) {
+                return Some(
+                    SafetyReason::new(
+                        "locked_file",
+                        format!("File '{name}' holds an active POSIX advisory lock (PID {pid})"),
+                    )
+                    .with_detail(entry.path().display().to_string()),
+                );
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        None
+    }
 }
 
 /// Non-mutating Unix advisory lock probe (`fcntl(F_GETLK)`). Returns the blocking process PID

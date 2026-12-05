@@ -130,6 +130,8 @@ impl PlanBuilder {
                 name: scan_item.name.clone(),
                 category: scan_item.category,
                 risk_tier: scan_item.risk_tier,
+                project_root: scan_item.project_root.clone(),
+                active_process_names: candidate.active_process_names.clone(),
                 mode: item_mode,
                 strategy: scan_item.strategy.clone(),
                 size: scan_item.size,
@@ -195,9 +197,14 @@ fn reconstruct_candidate_from_scan_item(
         }
     }
 
-    let inferred_procs = infer_active_processes(&item.rule_id);
-    if !inferred_procs.is_empty() {
-        candidate = candidate.with_active_processes(inferred_procs);
+    let mut procs = item.active_process_names.clone();
+    for inferred in infer_active_processes(&item.rule_id) {
+        if !procs.iter().any(|existing| existing == &inferred) {
+            procs.push(inferred);
+        }
+    }
+    if !procs.is_empty() {
+        candidate = candidate.with_active_processes(procs);
     }
 
     candidate

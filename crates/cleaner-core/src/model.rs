@@ -212,6 +212,8 @@ pub struct ScanItem {
     pub display_path: String,
     pub project_root: Option<PathBuf>,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub active_process_names: Vec<String>,
     pub size: SizeBreakdown,
     pub last_modified_ms: i64,
     pub strategy: CleanStrategy,
@@ -283,6 +285,10 @@ pub struct PlanItem {
     pub name: String,
     pub category: Category,
     pub risk_tier: RiskTier,
+    #[serde(default)]
+    pub project_root: Option<PathBuf>,
+    #[serde(default)]
+    pub active_process_names: Vec<String>,
     pub mode: DeleteMode,
     pub strategy: CleanStrategy,
     pub size: SizeBreakdown,

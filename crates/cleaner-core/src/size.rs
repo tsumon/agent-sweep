@@ -255,13 +255,13 @@ pub fn is_cloud_placeholder(path: &Path, meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        let _ = path;
         let attrs = meta.file_attributes();
         (attrs
             & (WIN_FILE_ATTRIBUTE_OFFLINE
                 | WIN_FILE_ATTRIBUTE_RECALL_ON_OPEN
                 | WIN_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
             != 0
+            || is_icloud_placeholder_name(path)
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -273,17 +273,16 @@ pub fn is_cloud_placeholder(path: &Path, meta: &fs::Metadata) -> bool {
 
 /// Returns `true` if metadata indicates a symlink or Windows NTFS reparse point (e.g. junction).
 pub fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Returns `true` on macOS if any SIP or immutable flag is set on the file/directory.

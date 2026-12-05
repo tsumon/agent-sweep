@@ -1505,6 +1505,7 @@ fn executor_enforces_delegate_cli_allowlist_and_skips_advisory_strategies() {
                 display_path: "virtual://git-version".to_string(),
                 project_root: None,
                 tags: Vec::new(),
+                active_process_names: Vec::new(),
                 size: SizeBreakdown::default(),
                 last_modified_ms: 0,
                 strategy: CleanStrategy::DelegateCli {
@@ -1525,6 +1526,7 @@ fn executor_enforces_delegate_cli_allowlist_and_skips_advisory_strategies() {
                 display_path: "virtual://evil".to_string(),
                 project_root: None,
                 tags: Vec::new(),
+                active_process_names: Vec::new(),
                 size: SizeBreakdown::default(),
                 last_modified_ms: 0,
                 strategy: CleanStrategy::DelegateCli {
@@ -1545,6 +1547,7 @@ fn executor_enforces_delegate_cli_allowlist_and_skips_advisory_strategies() {
                 display_path: "~/Docker.raw".to_string(),
                 project_root: None,
                 tags: vec!["vm-disk".to_string()],
+                active_process_names: Vec::new(),
                 size: SizeBreakdown::default(),
                 last_modified_ms: FIXED_NOW_MS - 30 * MS_PER_DAY,
                 strategy: CleanStrategy::AdvisoryOnly {
@@ -1852,4 +1855,404 @@ fn stage6_scopes_project_build_active_processes_to_project_cwd_or_cmdline() {
     let d_matching_cwd = eval.evaluate(&cand, &SizeBreakdown::default(), old_ms);
     assert_eq!(d_matching_cwd.status, SafetyStatus::Block);
     assert!(has_reason_code(&d_matching_cwd, "process_cwd_lock"));
+}
+
+#[test]
+fn stage2b_allows_ml_tokenizers_and_nested_package_configs_while_blocking_real_secrets() {
+    let (_tmp, provider, cfg) = make_isolated_env();
+    let eval = make_evaluator(
+        cfg,
+        Arc::clone(&provider),
+        Arc::new(MockProcessInspector::empty()),
+    );
+    let old_ms = FIXED_NOW_MS - 30 * MS_PER_DAY;
+
+    // ML tokenizer artifacts must NOT match the credential denylist, while `auth_token.json` MUST.
+    for tokenizer_name in [
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "tokenizer.model",
+        "special_tokens_map.json",
+    ] {
+        assert!(
+            !is_protected_credential_name(tokenizer_name),
+            "ML tokenizer artifact '{tokenizer_name}' must be exempt from *token*"
+        );
+    }
+    assert!(is_protected_credential_name("auth_token.json"));
+    assert!(is_protected_credential_name("tokenizer_auth.json"));
+    assert!(is_protected_credential_name("tokenizer_secret.json"));
+
+    // HuggingFace / LM Studio model directory containing tokenizer files -> ALLOWED.
+    let hf_model = provider
+        .cache
+        .join("huggingface")
+        .join("hub")
+        .join("models--Qwen--Qwen2.5");
+    write_file_with_mtime(
+        &hf_model
+            .join("snapshots")
+            .join("rev1")
+            .join("tokenizer.json"),
+        b"{}",
+        old_ms,
+    );
+    write_file_with_mtime(
+        &hf_model
+            .join("snapshots")
+            .join("rev1")
+            .join("tokenizer_config.json"),
+        b"{}",
+        old_ms,
+    );
+    write_file_with_mtime(
+        &hf_model
+            .join("snapshots")
+            .join("rev1")
+            .join("tokenizer.model"),
+        b"spm",
+        old_ms,
+    );
+    write_file_with_mtime(
+        &hf_model
+            .join("snapshots")
+            .join("rev1")
+            .join("special_tokens_map.json"),
+        b"{}",
+        old_ms,
+    );
+
+    let d_hf_ok = eval.evaluate(
+        &RuleCandidate::new(
+            "models.hf.hub",
+            "Qwen2.5",
+            Category::ModelsDocker,
+            RiskTier::HighRiskExternal,
+            &hf_model,
+            CleanStrategy::Trash,
+        ),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(
+        d_hf_ok.status,
+        SafetyStatus::Allow,
+        "HF model with tokenizer artifacts should be allowed, got: {d_hf_ok:?}"
+    );
+
+    // Same model directory containing `auth_token.json` -> BLOCKED!
+    write_file_with_mtime(
+        &hf_model
+            .join("snapshots")
+            .join("rev1")
+            .join("auth_token.json"),
+        b"{\"token\":\"secret\"}",
+        old_ms,
+    );
+    let d_hf_secret = eval.evaluate(
+        &RuleCandidate::new(
+            "models.hf.hub",
+            "Qwen2.5",
+            Category::ModelsDocker,
+            RiskTier::HighRiskExternal,
+            &hf_model,
+            CleanStrategy::Trash,
+        ),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_hf_secret.status, SafetyStatus::Block);
+    assert!(has_reason_code(
+        &d_hf_secret,
+        "embedded_protected_credential"
+    ));
+
+    // Non-secret config filenames at depth >= 2 inside `node_modules/` -> ALLOWED.
+    let proj = provider.home.join("Projects").join("pkg-configs");
+    let nm = proj.join("node_modules");
+    write_file_with_mtime(&proj.join("package.json"), b"{}", old_ms);
+    write_file_with_mtime(&nm.join("some-pkg").join("AGENTS.md"), b"# pkg", old_ms);
+    write_file_with_mtime(&nm.join("some-pkg").join("config.toml"), b"a = 1", old_ms);
+    write_file_with_mtime(&nm.join("some-pkg").join("ca.pem"), b"cert", old_ms);
+    let d_nm_ok = eval.evaluate(
+        &RuleCandidate::new(
+            "build.node_modules",
+            "node_modules",
+            Category::ProjectBuilds,
+            RiskTier::SafeRebuildable,
+            &nm,
+            CleanStrategy::Trash,
+        )
+        .with_project_root(&proj),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(
+        d_nm_ok.status,
+        SafetyStatus::Allow,
+        "depth-2 AGENTS.md/config.toml/ca.pem in node_modules should not false-block: {d_nm_ok:?}"
+    );
+
+    // Same non-secret config filenames inside `Category::AgentData` at depth 2 MUST STILL BLOCK!
+    let agent_dir = provider.home.join(".claude").join("some-cache");
+    write_file_with_mtime(
+        &agent_dir.join("nested").join("CLAUDE.md"),
+        b"# rules",
+        old_ms,
+    );
+    let d_agent_block = eval.evaluate(
+        &RuleCandidate::new(
+            "agent.claude.cache",
+            "Claude Cache",
+            Category::AgentData,
+            RiskTier::SafeRebuildable,
+            &agent_dir,
+            CleanStrategy::Trash,
+        ),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_agent_block.status, SafetyStatus::Block);
+    assert!(has_reason_code(
+        &d_agent_block,
+        "embedded_protected_credential"
+    ));
+
+    // Real private key (`*.key`) at depth 2 inside `node_modules/` MUST STILL BLOCK!
+    write_file_with_mtime(&nm.join("some-pkg").join("private.key"), b"KEY", old_ms);
+    let d_nm_key = eval.evaluate(
+        &RuleCandidate::new(
+            "build.node_modules",
+            "node_modules",
+            Category::ProjectBuilds,
+            RiskTier::SafeRebuildable,
+            &nm,
+            CleanStrategy::Trash,
+        )
+        .with_project_root(&proj),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_nm_key.status, SafetyStatus::Block);
+    assert!(has_reason_code(&d_nm_key, "embedded_protected_credential"));
+}
+
+#[test]
+fn plan_persists_active_process_names_and_project_root_for_execution_time_stage6() {
+    let (tmp, provider, cfg) = make_isolated_env();
+    let old_ms = FIXED_NOW_MS - 30 * MS_PER_DAY;
+
+    let claude_debug = provider.home.join(".claude").join("debug").join("old-run");
+    write_file_with_mtime(&claude_debug.join("trace.log"), b"log", old_ms);
+    set_mtime_ms(&claude_debug, old_ms);
+
+    let nested_proj = provider.home.join("Projects").join("web-e2e");
+    let cypress_videos = nested_proj.join("cypress").join("videos");
+    write_file_with_mtime(&nested_proj.join("package.json"), b"{}", old_ms);
+    write_file_with_mtime(&cypress_videos.join("spec.mp4"), b"video", old_ms);
+    set_mtime_ms(&cypress_videos, old_ms);
+
+    let procs = Arc::new(MockProcessInspector::empty());
+    let eval = make_evaluator(cfg.clone(), Arc::clone(&provider), Arc::clone(&procs));
+
+    let report = ScanCoordinator::run(
+        vec![
+            RuleCandidate::new(
+                "agent.claude.debug",
+                "Claude Debug",
+                Category::AgentData,
+                RiskTier::SafeRebuildable,
+                &claude_debug,
+                CleanStrategy::Trash,
+            )
+            .with_active_processes(["claude"]),
+            RuleCandidate::new(
+                "build.cypress.videos",
+                "Cypress Videos",
+                Category::ProjectBuilds,
+                RiskTier::SafeRebuildable,
+                &cypress_videos,
+                CleanStrategy::Trash,
+            )
+            .with_project_root(&nested_proj),
+        ],
+        &ScanOptions::default(),
+        &cfg,
+        provider.as_ref(),
+        eval.as_ref(),
+        &NoopSink,
+        &Arc::new(AtomicBool::new(false)),
+        fixed_clock().as_ref(),
+        &MountGuard::empty(),
+    )
+    .expect("scan");
+
+    assert_eq!(report.items.len(), 2);
+    let ids: Vec<String> = report.items.iter().map(|i| i.id.clone()).collect();
+    let plan = PlanBuilder::build_plan_with_clock(
+        &report,
+        &ids,
+        DeleteMode::Permanent,
+        &cfg,
+        eval.as_ref(),
+        fixed_clock().as_ref(),
+    )
+    .expect("build_plan");
+
+    let claude_plan_item = plan
+        .items
+        .iter()
+        .find(|i| i.rule_id == "agent.claude.debug")
+        .unwrap();
+    assert_eq!(
+        claude_plan_item.active_process_names,
+        vec!["claude".to_string()]
+    );
+    let cypress_plan_item = plan
+        .items
+        .iter()
+        .find(|i| i.rule_id == "build.cypress.videos")
+        .unwrap();
+    assert_eq!(cypress_plan_item.project_root, Some(nested_proj.clone()));
+
+    // Now `claude` starts running AND `node` opens inside `nested_proj` between plan and execute!
+    procs.set_processes(vec![
+        RunningProcess {
+            pid: 8101,
+            name: "claude".to_string(),
+            cwd: None,
+            cmdline: vec!["claude".to_string()],
+        },
+        RunningProcess {
+            pid: 8102,
+            name: "node".to_string(),
+            cwd: Some(nested_proj.clone()),
+            cmdline: vec!["node".to_string(), "run-e2e.js".to_string()],
+        },
+    ]);
+
+    let journal = AuditJournal::from_path(tmp.path().join("stage6_persist_journal.jsonl"));
+    let executor = PlanExecutor::with_default_evaluator(eval, journal)
+        .with_paths(provider)
+        .with_clock(fixed_clock());
+
+    let exec = executor.execute_plan(&plan, true).expect("execute_plan");
+    assert_eq!(exec.succeeded_count, 0);
+    assert_eq!(exec.failed_count, 2);
+    assert!(
+        claude_debug.exists(),
+        "claude debug dir must be protected at execution time via persisted active_process_names"
+    );
+    assert!(
+        cypress_videos.exists(),
+        "nested cypress/videos must be protected at execution time via persisted project_root"
+    );
+}
+
+#[test]
+fn stage6_shell_cwd_guard_blocks_only_when_inside_target() {
+    let (_tmp, provider, cfg) = make_isolated_env();
+    let old_ms = FIXED_NOW_MS - 30 * MS_PER_DAY;
+
+    let proj = provider.home.join("Projects").join("shell-proj");
+    let nm = proj.join("node_modules");
+    let wt = provider.home.join("Projects").join("wt-feature");
+    write_file_with_mtime(&proj.join("package.json"), b"{}", old_ms);
+    write_file_with_mtime(&nm.join("a.js"), b"1", old_ms);
+    write_file_with_mtime(&wt.join("README.md"), b"hi", old_ms);
+
+    let procs = Arc::new(MockProcessInspector::new(vec![
+        RunningProcess {
+            pid: 3001,
+            name: "-zsh".to_string(),
+            cwd: Some(proj.clone()),
+            cmdline: vec!["-zsh".to_string()],
+        },
+        RunningProcess {
+            pid: 3002,
+            name: "bash".to_string(),
+            cwd: Some(wt.join("src")),
+            cmdline: vec!["/bin/bash".to_string()],
+        },
+    ]));
+    let eval = make_evaluator(cfg, Arc::clone(&provider), Arc::clone(&procs));
+
+    // Shell open in `proj` (parent) MUST NOT block `proj/node_modules`.
+    let d_nm = eval.evaluate(
+        &RuleCandidate::new(
+            "build.node_modules",
+            "node_modules",
+            Category::ProjectBuilds,
+            RiskTier::SafeRebuildable,
+            &nm,
+            CleanStrategy::Trash,
+        )
+        .with_project_root(&proj),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_nm.status, SafetyStatus::Allow);
+
+    // Shell open inside `wt/src` (descendant of target `wt`) MUST block `wt`!
+    let d_wt = eval.evaluate(
+        &RuleCandidate::new(
+            "build.git_worktree",
+            "wt-feature",
+            Category::ProjectBuilds,
+            RiskTier::HighRiskExternal,
+            &wt,
+            CleanStrategy::Trash,
+        ),
+        &SizeBreakdown::default(),
+        old_ms,
+    );
+    assert_eq!(d_wt.status, SafetyStatus::Block);
+    assert!(has_reason_code(&d_wt, "process_cwd_lock"));
+}
+
+#[test]
+fn doctor_detects_orbstack_group_container_and_colima_diffdisk() {
+    let (_tmp, provider, cfg) = make_isolated_env();
+    let orbstack = provider
+        .home
+        .join("Library")
+        .join("Group Containers")
+        .join("group.dev.orbstack")
+        .join("data")
+        .join("data.img");
+    let colima_default = provider
+        .home
+        .join(".colima")
+        .join("_lima")
+        .join("colima")
+        .join("diffdisk");
+    let colima_work = provider
+        .home
+        .join(".colima")
+        .join("_lima")
+        .join("colima-work")
+        .join("diffdisk");
+
+    write_file_with_mtime(&orbstack, b"orbstack-img", FIXED_NOW_MS);
+    write_file_with_mtime(&colima_default, b"colima-default", FIXED_NOW_MS);
+    write_file_with_mtime(&colima_work, b"colima-work", FIXED_NOW_MS);
+
+    let report = run_doctor_with_provider(&cfg, provider.as_ref());
+    let titles: Vec<&str> = report.notices.iter().map(|n| n.title.as_str()).collect();
+    assert!(
+        titles.iter().any(|t| t.contains("OrbStack (data.img)")),
+        "expected OrbStack notice at Group Containers path, got: {titles:?}"
+    );
+    assert!(
+        titles
+            .iter()
+            .any(|t| t.contains("Colima (colima/diffdisk)")),
+        "expected Colima default diffdisk notice, got: {titles:?}"
+    );
+    assert!(
+        titles
+            .iter()
+            .any(|t| t.contains("Colima (colima-work/diffdisk)")),
+        "expected Colima named profile diffdisk notice, got: {titles:?}"
+    );
 }

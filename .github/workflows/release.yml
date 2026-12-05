@@ -16,8 +16,42 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  verify-version:
+    name: Preflight Version Parity
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Verify Cargo.toml, tauri.conf.json, and release tag parity
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(python3 -c 'import pathlib, re; text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8"); m = re.search(r"\[workspace\.package\][^\[]*?^\s*version\s*=\s*\"([^\"]+)\"", text, re.M | re.S); assert m, "Missing [workspace.package] version in Cargo.toml"; print(m.group(1))')"
+          TAURI_VER="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"])')"
+          echo "Cargo.toml version:      ${CARGO_VER}"
+          echo "tauri.conf.json version: ${TAURI_VER}"
+          if [ "${CARGO_VER}" != "${TAURI_VER}" ]; then
+            echo "::error::Version mismatch: Cargo.toml (${CARGO_VER}) != src-tauri/tauri.conf.json (${TAURI_VER})"
+            exit 1
+          fi
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            EXPECTED_TAG="v${CARGO_VER}"
+            ACTUAL_TAG="${{ github.ref_name }}"
+            echo "Release tag:             ${ACTUAL_TAG}"
+            if [ "${ACTUAL_TAG}" != "${EXPECTED_TAG}" ]; then
+              echo "::error::Tag mismatch: git tag (${ACTUAL_TAG}) != expected (${EXPECTED_TAG})"
+              exit 1
+            fi
+          fi
+          echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+
   build-desktop:
     name: Desktop Bundle (${{ matrix.label }})
+    needs: [verify-version]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -42,7 +76,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Linux Tauri v2 & bundling dependencies
         if: runner.os == 'Linux'
@@ -57,7 +91,10 @@ jobs:
             libappindicator3-dev \
             librsvg2-dev \
             patchelf \
-            file
+            file \
+            wget \
+            curl \
+            libfuse2
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -67,28 +104,122 @@ jobs:
       - name: Restore Cargo build cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Install zero-Node Tauri CLI (v2)
-        uses: taiki-e/install-action@v2
-        with:
-          tool: tauri-cli
+      - name: Install deterministic prebuilt cargo-tauri v2.13.0 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CLI_VER="2.13.0"
+          mkdir -p "$HOME/.cargo/bin"
+          ARCH="$(uname -m)"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then
+              HOST_TARGET="aarch64-apple-darwin"
+            else
+              HOST_TARGET="x86_64-apple-darwin"
+            fi
+            ASSET="cargo-tauri-${HOST_TARGET}.zip"
+          else
+            if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+              HOST_TARGET="aarch64-unknown-linux-gnu"
+            else
+              HOST_TARGET="x86_64-unknown-linux-gnu"
+            fi
+            ASSET="cargo-tauri-${HOST_TARGET}.tgz"
+          fi
+          URL="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VER}/${ASSET}"
+          TMPDIR_CLI="$(mktemp -d)"
+          if curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "${TMPDIR_CLI}/${ASSET}"; then
+            if [[ "$ASSET" == *.zip ]]; then
+              unzip -oq "${TMPDIR_CLI}/${ASSET}" -d "${TMPDIR_CLI}"
+            else
+              tar -xzf "${TMPDIR_CLI}/${ASSET}" -C "${TMPDIR_CLI}"
+            fi
+            BIN_PATH="$(find "${TMPDIR_CLI}" -type f -name 'cargo-tauri' | head -n 1)"
+            if [ -n "${BIN_PATH}" ]; then
+              install -m 755 "${BIN_PATH}" "$HOME/.cargo/bin/cargo-tauri"
+            else
+              echo "::warning::cargo-tauri binary not found in ${ASSET}; falling back to cargo install"
+              cargo install tauri-cli --version "${TAURI_CLI_VER}" --locked
+            fi
+          else
+            echo "::warning::Failed to download ${URL}; falling back to cargo install"
+            cargo install tauri-cli --version "${TAURI_CLI_VER}" --locked
+          fi
+          cargo tauri --version
 
-      - name: Build desktop installer bundles via tauri-action (zero-Node)
+      - name: Install deterministic prebuilt cargo-tauri v2.13.0 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "2.13.0"
+          $hostTarget = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
+          $asset = "cargo-tauri-$hostTarget.zip"
+          $url = "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v$ver/$asset"
+          $tmp = Join-Path $env:RUNNER_TEMP "tauri-cli"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $binDir = Join-Path $env:USERPROFILE ".cargo\bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          try {
+            Invoke-WebRequest -Uri $url -OutFile (Join-Path $tmp $asset) -MaximumRetryCount 3 -RetryIntervalSec 2
+            Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
+            $bin = Get-ChildItem -Path $tmp -Recurse -Filter "cargo-tauri.exe" | Select-Object -First 1
+            if ($null -eq $bin) {
+              throw "cargo-tauri.exe missing from $asset"
+            }
+            Copy-Item $bin.FullName (Join-Path $binDir "cargo-tauri.exe") -Force
+          } catch {
+            Write-Warning "Failed to download $url ($_); falling back to cargo install"
+            cargo install tauri-cli --version $ver --locked
+          }
+          cargo tauri --version
+
+      - name: Determine code-signing mode
+        id: sign
+        shell: bash
+        env:
+          HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          HAS_APPLE_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ] && { [ "${HAS_APPLE_CERT}" = "true" ] || [ "${HAS_APPLE_IDENTITY}" = "true" ]; }; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "extra_args=--no-sign" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build desktop installer bundles via tauri-action (unsigned / zero-Node)
+        if: steps.sign.outputs.signed != 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Optional macOS signing & notarization (gracefully builds unsigned when unset)
+          NO_STRIP: "true"
+        with:
+          projectPath: .
+          tauriScript: cargo tauri
+          retryAttempts: 2
+          args: --target ${{ matrix.target }} ${{ matrix.bundle_args }} ${{ steps.sign.outputs.extra_args }}
+
+      - name: Build desktop installer bundles via tauri-action (macOS signed / zero-Node)
+        if: steps.sign.outputs.signed == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # Optional Windows code signing (gracefully builds unsigned when unset)
-          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           projectPath: .
           tauriScript: cargo tauri
+          retryAttempts: 2
           args: --target ${{ matrix.target }} ${{ matrix.bundle_args }}
 
       - name: Stage macOS bundles (.dmg and .app.tar.gz)
@@ -96,10 +227,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
           mkdir -p dist-desktop
           BUNDLE_DIR="target/${{ matrix.target }}/release/bundle"
           for dmg in "${BUNDLE_DIR}"/dmg/*.dmg; do
-            [ -f "$dmg" ] && cp "$dmg" "dist-desktop/$(basename "$dmg" .dmg)-${{ matrix.target }}.dmg"
+            base="$(basename "$dmg")"
+            case "$base" in
+              *aarch64*|*x64*|*x86_64*|*universal*)
+                cp "$dmg" "dist-desktop/${base}"
+                ;;
+              *)
+                cp "$dmg" "dist-desktop/$(basename "$dmg" .dmg)-${{ matrix.target }}.dmg"
+                ;;
+            esac
           done
           if [ -d "${BUNDLE_DIR}/macos/AgentSweep.app" ]; then
             tar -czf "dist-desktop/AgentSweep-${{ matrix.target }}.app.tar.gz" -C "${BUNDLE_DIR}/macos" AgentSweep.app
@@ -136,6 +276,7 @@ jobs:
 
   build-cli:
     name: Standalone CLI (${{ matrix.label }})
+    needs: [verify-version]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -156,7 +297,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -202,7 +343,7 @@ jobs:
 
   publish:
     name: Checksums, Provenance & Publish Release
-    needs: [build-desktop, build-cli]
+    needs: [verify-version, build-desktop, build-cli]
     runs-on: ubuntu-22.04
 
     steps:
@@ -220,6 +361,89 @@ jobs:
           (cd release-assets && LC_ALL=C sha256sum * > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
+      - name: Generate bilingual release notes (ZH / EN)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify-version.outputs.version }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, textwrap
+
+          version = os.environ["RELEASE_VERSION"]
+          raw_tag = os.environ["RELEASE_TAG"]
+          tag = raw_tag if raw_tag.startswith("v") else f"v{version}"
+          assets_dir = pathlib.Path("release-assets")
+          files = sorted(
+              p.name for p in assets_dir.iterdir()
+              if p.is_file() and p.name != "SHA256SUMS.txt"
+          )
+
+          def pick(predicate):
+              matches = [f"`{f}`" for f in files if predicate(f)]
+              return ", ".join(matches) if matches else "—"
+
+          mac_arm_desktop = pick(lambda f: ("aarch64" in f or "arm64" in f) and (f.endswith(".dmg") or f.endswith(".app.tar.gz")))
+          mac_x64_desktop = pick(lambda f: ("x64" in f or "x86_64" in f) and (f.endswith(".dmg") or f.endswith(".app.tar.gz")))
+          win_desktop = pick(lambda f: f.endswith(".msi") or f.endswith(".exe"))
+          linux_desktop = pick(lambda f: f.endswith(".AppImage") or f.endswith(".deb"))
+
+          mac_arm_cli = pick(lambda f: f.startswith("agent-sweep-") and "aarch64-apple-darwin" in f)
+          mac_x64_cli = pick(lambda f: f.startswith("agent-sweep-") and "x86_64-apple-darwin" in f)
+          win_cli = pick(lambda f: f.startswith("agent-sweep-") and "windows" in f)
+          linux_cli = pick(lambda f: f.startswith("agent-sweep-") and "linux" in f)
+
+          notes = textwrap.dedent(f"""\
+              ## AgentSweep {tag}
+
+              **AgentSweep** is a cross-platform, fail-closed disk cleaner built for AI coding agents, project build artifacts, developer & MCP caches, and local LLM/Docker storage.
+
+              **AgentSweep** 是一款跨平台、默认安全（Fail-Closed）的磁盘空间清理工具，专为 AI 编程 Agent 数据、工程构建产物、开发与 MCP 缓存以及本地大模型 / Docker 存储而设计。
+
+              ---
+
+              ### Download Matrix / 下载矩阵
+
+              | Platform / 平台 | Desktop App / 桌面客户端 | Standalone CLI / 独立命令行 |
+              | --- | --- | --- |
+              | **macOS (Apple Silicon / arm64)** | {mac_arm_desktop} | {mac_arm_cli} |
+              | **macOS (Intel / x86_64)** | {mac_x64_desktop} | {mac_x64_cli} |
+              | **Windows (x64)** | {win_desktop} | {win_cli} |
+              | **Linux (x64)** | {linux_desktop} | {linux_cli} |
+              | **Checksums / 校验清单** | `SHA256SUMS.txt` | `SHA256SUMS.txt` |
+
+              ---
+
+              ### First-Launch Notes (Unsigned Builds) / 首次启动说明（未签名构建）
+
+              - **macOS Gatekeeper**: Because this open-source release is currently unsigned, macOS may display *"AgentSweep is damaged and can't be opened"* or *"unidentified developer"*. After dragging `AgentSweep.app` into `/Applications`, clear the quarantine attribute once:
+                由于当前开源版本暂未配备 Apple 开发者签名，首次打开如提示「已损坏」或「无法验证开发者」，请将 `AgentSweep.app` 拖入 `/Applications` 后在终端执行一次：
+                ```bash
+                xattr -cr /Applications/AgentSweep.app
+                ```
+              - **Windows SmartScreen**: Windows Defender SmartScreen may warn on first run. Click **More info** -> **Run anyway** (**更多信息** -> **仍要运行**).
+              - **Linux AppImage**: Mark executable before launching (`chmod +x AgentSweep*.AppImage`).
+
+              ---
+
+              ### Verify Checksums / 校验 SHA-256 完整性
+
+              ```bash
+              # macOS
+              shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+
+              # Linux
+              sha256sum -c SHA256SUMS.txt --ignore-missing
+
+              # Windows (PowerShell)
+              Get-FileHash .\\AgentSweep_*.exe -Algorithm SHA256
+              ```
+          """)
+          pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+          cat release-notes.md
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -229,5 +453,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: release-notes.md
           generate_release_notes: true
           files: release-assets/*

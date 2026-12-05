@@ -9,8 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cleaner_core::{
-    Category, CleanStrategy, DiscoveryContext, RiskTier, RuleCandidate, RuleDetector,
-    SizeBreakdown, deduplicate_candidates, metadata_mtime_ms, physical_file_size,
+    Category, CleanStrategy, DiscoveryContext, InodeTracker, MeasureOptions, RiskTier,
+    RuleCandidate, RuleDetector, SizeBreakdown, deduplicate_candidates, measure_path,
+    metadata_mtime_ms, physical_file_size,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -1075,7 +1076,20 @@ fn detect_vm_disks_advisory(
                         {
                             (alt_diffdisk, Some(m))
                         } else {
-                            (profile_dir, None)
+                            let tracker = InodeTracker::new();
+                            let opts = MeasureOptions {
+                                mount_guard: Some(ctx.mount_guard),
+                                cancel: Some(ctx.cancel.as_ref()),
+                                ..MeasureOptions::default()
+                            };
+                            let advisory = match measure_path(&profile_dir, &tracker, &opts) {
+                                Ok(mut m) => {
+                                    m.size.reclaimable_now_bytes = 0;
+                                    (m.size, m.last_modified_ms)
+                                }
+                                Err(_) => (SizeBreakdown::default(), 0),
+                            };
+                            (profile_dir, Some(advisory))
                         };
 
                     let mut cand = RuleCandidate::new(

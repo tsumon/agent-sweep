@@ -19,17 +19,9 @@ pub const CREDENTIAL_SCAN_MAX_DEPTH: usize = 3;
 /// Maximum filesystem entries inspected during a single target's shallow credential scan.
 pub const CREDENTIAL_SCAN_MAX_ENTRIES: usize = 500;
 
-/// Exact case-insensitive protected filenames that must NEVER be deleted.
-const PROTECTED_EXACT_NAMES: &[&str] = &[
+/// Exact case-insensitive real secret/auth filenames blocked at all depths & categories.
+const PROTECTED_SECRET_EXACT_NAMES: &[&str] = &[
     ".env",
-    "settings.json",
-    "settings.local.json",
-    "config.toml",
-    "config.yaml",
-    "config.yml",
-    "claude.md",
-    "agents.md",
-    "gemini.md",
     "hosts.json",
     "state.vscdb",
     ".npmrc",
@@ -38,6 +30,21 @@ const PROTECTED_EXACT_NAMES: &[&str] = &[
     "cookies",
     "login data",
     "stored_tokens",
+];
+
+/// Non-secret config/instruction filenames protected at top level, depth 1, or anywhere
+/// inside `Category::AgentData` (scoped so nested third-party package/cache files such as
+/// `node_modules/<pkg>/AGENTS.md` or `.cargo/registry/src/<crate>/config.toml` do not
+/// trigger false blocks).
+const SCOPED_CONFIG_EXACT_NAMES: &[&str] = &[
+    "settings.json",
+    "settings.local.json",
+    "config.toml",
+    "config.yaml",
+    "config.yml",
+    "claude.md",
+    "agents.md",
+    "gemini.md",
 ];
 
 /// Source/build artifact extensions exempt from broad `*credential*` / `*secret*` / `*token*`
@@ -49,19 +56,34 @@ const CODE_EXTENSIONS_EXEMPT_AT_NESTED_BUILD_DEPTH: &[&str] = &[
     "hpp", "css", "scss", "html", "svg", "wasm",
 ];
 
-/// Returns `true` if `file_name` matches the immutable built-in credential or config denylist:
-/// `*auth*.json`, `*credential*`, `*secret*`, `*token*`, `id_ed25519*`, `id_rsa*`, `.env`,
-/// `.env.*`, `settings.json`, `settings.local.json`, `config.toml`, `config.yaml`, `mcp*.json`,
-/// `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `hosts.json`, `state.vscdb`, `.npmrc`, `.pypirc`,
-/// `.netrc`, `*.pem`, `*.key`, `Cookies`, `Login Data`.
-pub fn is_protected_credential_name(file_name: &str) -> bool {
-    match_protected_name(file_name, false)
+/// Returns `true` for standard ML model tokenizer artifacts (`tokenizer*.json`,
+/// `tokenizer.model`, `special_tokens_map.json`) that should not trigger `*token*` blocks
+/// inside HuggingFace or LM Studio model caches.
+fn is_exempt_ml_tokenizer_name(lower_name: &str) -> bool {
+    (lower_name.starts_with("tokenizer") && lower_name.ends_with(".json"))
+        || lower_name == "tokenizer.model"
+        || lower_name == "special_tokens_map.json"
 }
 
-fn match_protected_name(file_name: &str, relax_broad_wildcards_for_code: bool) -> bool {
+/// Returns `true` if `file_name` matches the immutable built-in credential or config denylist:
+/// `*auth*.json`, `*credential*`, `*secret*`, `*token*` (excluding ML tokenizer artifacts),
+/// `id_ed25519*`, `id_rsa*`, `.env`, `.env.*`, `settings.json`, `settings.local.json`,
+/// `config.toml`, `config.yaml`, `mcp*.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
+/// `hosts.json`, `state.vscdb`, `.npmrc`, `.pypirc`, `.netrc`, `*.pem`, `*.key`, `Cookies`,
+/// `Login Data`.
+pub fn is_protected_credential_name(file_name: &str) -> bool {
+    match_protected_name(file_name, true, false)
+}
+
+fn match_protected_name(
+    file_name: &str,
+    include_scoped_configs: bool,
+    relax_broad_wildcards_for_code: bool,
+) -> bool {
     let lower = file_name.to_ascii_lowercase();
 
-    if PROTECTED_EXACT_NAMES.contains(&lower.as_str()) {
+    // Real secrets & auth stores — always blocked at every depth & category.
+    if PROTECTED_SECRET_EXACT_NAMES.contains(&lower.as_str()) {
         return true;
     }
 
@@ -75,8 +97,8 @@ fn match_protected_name(file_name: &str, relax_broad_wildcards_for_code: bool) -
         return true;
     }
 
-    // Private keys & certificates: `*.pem`, `*.key`
-    if lower.ends_with(".pem") || lower.ends_with(".key") {
+    // Private keys: `*.key` (always blocked at all depths)
+    if lower.ends_with(".key") {
         return true;
     }
 
@@ -90,12 +112,25 @@ fn match_protected_name(file_name: &str, relax_broad_wildcards_for_code: bool) -
         return true;
     }
 
-    // Broad wildcards: `*credential*`, `*secret*`, `*token*`
-    if lower.contains("credential") || lower.contains("secret") || lower.contains("token") {
-        if relax_broad_wildcards_for_code && has_exempt_code_extension(&lower) {
+    // Scoped non-secret config filenames & certificates (`*.pem`): blocked at top level,
+    // depth 1, or anywhere inside `Category::AgentData`.
+    if include_scoped_configs
+        && (SCOPED_CONFIG_EXACT_NAMES.contains(&lower.as_str()) || lower.ends_with(".pem"))
+    {
+        return true;
+    }
+
+    // Broad secret wildcards: `*credential*`, `*secret*`
+    if lower.contains("credential") || lower.contains("secret") {
+        return !(relax_broad_wildcards_for_code && has_exempt_code_extension(&lower));
+    }
+
+    // Broad token wildcard: `*token*` (exempting standard ML tokenizer artifacts)
+    if lower.contains("token") {
+        if is_exempt_ml_tokenizer_name(&lower) {
             return false;
         }
-        return true;
+        return !(relax_broad_wildcards_for_code && has_exempt_code_extension(&lower));
     }
 
     false
@@ -184,8 +219,9 @@ pub fn check_credential_denylist(
         let Some(name) = entry.file_name().to_str() else {
             continue;
         };
+        let include_scoped_configs = category == Category::AgentData || entry.depth() <= 1;
         let relax_code = is_build_or_cache && entry.depth() >= 2;
-        if match_protected_name(name, relax_code) {
+        if match_protected_name(name, include_scoped_configs, relax_code) {
             return Some(
                 SafetyReason::new(
                     "embedded_protected_credential",

@@ -922,6 +922,7 @@ mod tests {
                 display_path: "/tmp/npx".to_string(),
                 project_root: None,
                 tags: vec!["mcp".to_string()],
+                active_process_names: Vec::new(),
                 size: SizeBreakdown {
                     physical_bytes: 1000,
                     logical_bytes: 1000,

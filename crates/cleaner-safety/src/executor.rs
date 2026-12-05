@@ -871,7 +871,9 @@ fn safe_permanent_delete(canonical_path: &Path) -> Result<(), String> {
     if is_symlink_or_reparse_point(&meta) {
         #[cfg(windows)]
         {
-            if meta.is_dir() {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            if meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                 return fs::remove_dir(canonical_path).map_err(|err| {
                     format!(
                         "Failed to unlink junction '{}': {err}",
@@ -997,16 +999,23 @@ fn reconstruct_candidate_from_plan_item(item: &PlanItem, is_virtual: bool) -> Ru
     )
     .with_virtual(is_virtual);
 
-    if item.category == Category::ProjectBuilds
+    if let Some(ref proj) = item.project_root {
+        candidate = candidate.with_project_root(proj.clone());
+    } else if item.category == Category::ProjectBuilds
         && let Some(parent) = item.canonical_path.parent()
         && looks_like_project_root(parent)
     {
         candidate = candidate.with_project_root(parent.to_path_buf());
     }
 
-    let inferred = infer_active_processes(&item.rule_id);
-    if !inferred.is_empty() {
-        candidate = candidate.with_active_processes(inferred);
+    let mut procs = item.active_process_names.clone();
+    for inferred in infer_active_processes(&item.rule_id) {
+        if !procs.iter().any(|existing| existing == &inferred) {
+            procs.push(inferred);
+        }
+    }
+    if !procs.is_empty() {
+        candidate = candidate.with_active_processes(procs);
     }
 
     candidate
